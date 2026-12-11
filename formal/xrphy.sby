@@ -1,0 +1,15 @@
+[options]
+mode bmc
+depth 4
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal mkXrphyFormalTop.v
+read -formal -sv xrphy_props.sv
+prep -top xrphy_props
+
+[files]
+build/mkXrphyFormalTop.v
+xrphy_props.sv

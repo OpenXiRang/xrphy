@@ -1,6 +1,7 @@
 package PadClkTb;
 
 import Pad::*;
+import SysIf::*;
 import ClkRst::*;
 
 (* synthesize *)
