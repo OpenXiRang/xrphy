@@ -2,6 +2,7 @@ name: xrphy
 version: 0.1.0
 spec: '2.0'
 kind: library
+layer: L2
 lang:
 - bsv
 deps:
@@ -9,6 +10,7 @@ deps:
 identity:
   slug: xrphy-openxirang-bsv
   display_name: OpenXiRang L2 PDK-Agnostic Clock, Reset, Pad, and TechSram Adapters
-  summary: PDK-neutral clock gating, reset synchronization, pad debouncing, and TechSramIfc-to-RegTarget adapters backed by xrabi TechABI.
+  summary: PDK-neutral clock gating, reset synchronization, pad debouncing, and TechSramIfc-to-RegTarget
+    adapters backed by xrabi TechABI.
   category: infrastructure
   maturity: formal
