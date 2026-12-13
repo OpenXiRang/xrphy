@@ -14,3 +14,10 @@ identity:
     adapters backed by xrabi TechABI.
   category: infrastructure
   maturity: formal
+sched:
+  sigma:
+    ctrl:
+      req_to_rdy: false
+      req_to_rsp: true
+      rdy_to_req: false
+      rsp_to_req: false
