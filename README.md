@@ -19,6 +19,7 @@
 - `ClkRst`: `mkBitSync`, `mkTechCg`, `mkRstSync`, `mkClkMux`.
 - `PadRing`: `mkDebouncer`, `mkEdgeSync`, `mkPadDriver`.
 - `SramWrap`: `mkTechSramRegTarget`.
+- `SerdesPma` / `SerdesPcs` **(RC/RFC)**: `mkBehavPmaLane`, `mkOversampleCdr`, `mkPmaPinBridge`, `mkSerdesPcsLane`, `mkSerdesPcsMultiLane` (provisional until next full-architecture freeze).
 
 ### Usage
 

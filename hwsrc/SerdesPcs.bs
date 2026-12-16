@@ -1,3 +1,4 @@
+-- Status: RC/RFC (provisional SerDes PMA/PCS; to be frozen during next full-architecture alignment)
 package SerdesPcs(
   RawCodec(..),
   Codec8b10b(..),
