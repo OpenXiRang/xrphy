@@ -1,0 +1,129 @@
+package SerdesPma(
+  BehavPmaIfc(..),
+  OversampleCdrIfc(..),
+  PmaPinBridgeIfc(..),
+  mkBehavPmaLane,
+  mkOversampleCdr,
+  mkPmaPinBridge
+) where
+
+import SerdesAbi
+import TechAbi
+
+interface BehavPmaIfc w =
+  lane       :: PmaLaneIfc w
+  injectErr  :: Bit w -> Action {-# always_ready, always_enabled #-}
+  linkReady  :: Bool {-# always_ready #-}
+
+mkBehavPmaLane :: (IsModule m c, Add _a 1 w) => UInt 8 -> m (BehavPmaIfc w)
+mkBehavPmaLane lockCycles = module
+  txBuf    :: Reg (Bit w)      <- mkReg 0
+  txIdle   :: Reg Bool         <- mkReg True
+  rxDataR  :: Reg (Bit w)      <- mkReg 0
+  rxValR   :: Reg Bool         <- mkReg False
+  polInv   :: Reg Bool         <- mkReg False
+  lbMode   :: Reg LoopbackMode <- mkReg LbNone
+  eqReg    :: Reg (Bit 4)      <- mkReg 0
+  errMask  :: Wire (Bit w)     <- mkDWire 0
+  lockCnt  :: Reg (UInt 8)     <- mkReg 0
+  let cdrLock :: Bool = lockCnt >= lockCycles
+
+  rules
+    "pma_lock_tick": when True ==>
+      if lockCnt < lockCycles then lockCnt := lockCnt + 1 else noAction
+
+  interface
+    lane =
+      interface PmaLaneIfc
+        tx_data = txBuf
+        tx_elecidle = txIdle
+        rx_data d = action
+          let raw :: Bit w = if lbMode == LbNearEndPma then txBuf else d
+              inv :: Bit w = if polInv then invert raw else raw
+          rxDataR := (inv ^ errMask)
+        rx_valid v = action
+          rxValR := (if lbMode == LbNearEndPma then True else v)
+        rx_cdr_lock = cdrLock
+        rx_polarity p = action polInv := p
+        eq_ctrl e     = action eqReg := e
+        loopback m    = action lbMode := m
+    injectErr m = action errMask := m
+    linkReady   = cdrLock
+
+interface OversampleCdrIfc =
+  sample4x :: Bit 4 -> Action {-# always_ready, always_enabled #-}
+  bitOut   :: Bit 1 {-# always_ready #-}
+  bitValid :: Bool  {-# always_ready #-}
+  locked   :: Bool  {-# always_ready #-}
+
+mkOversampleCdr :: (IsModule m c) => m OversampleCdrIfc
+mkOversampleCdr = module
+  prevEdge :: Reg (Bit 4) <- mkReg 0
+  phase    :: Reg (Bit 2) <- mkReg 1
+  bitR     :: Reg (Bit 1) <- mkReg 0
+  valR     :: Reg Bool    <- mkReg False
+  lockCnt  :: Reg (UInt 4) <- mkReg 0
+
+  interface
+    sample4x s = action
+      let e0 = s[0:0] /= prevEdge[3:3]
+          e1 = s[1:1] /= s[0:0]
+          e2 = s[2:2] /= s[1:1]
+          e3 = s[3:3] /= s[2:2]
+          picked :: Bit 1 = case phase of
+            0 -> s[0:0]
+            1 -> s[1:1]
+            2 -> s[2:2]
+            3 -> s[3:3]
+      prevEdge := s
+      bitR := picked
+      valR := True
+      if e0 then phase := 2
+      else if e1 then phase := 3
+      else if e2 then phase := 0
+      else if e3 then phase := 1
+      else noAction
+      if lockCnt < 8 then lockCnt := lockCnt + 1 else noAction
+    bitOut   = bitR
+    bitValid = valR
+    locked   = lockCnt >= 8
+
+interface PmaPinBridgeIfc w =
+  lane :: PmaLaneIfc w
+  tech :: TechPhyIfc
+  extTx :: Bit w {-# always_ready #-}
+  extRx :: Bit w -> Action {-# always_ready, always_enabled #-}
+
+mkPmaPinBridge :: (IsModule m c) => m (PmaPinBridgeIfc w)
+mkPmaPinBridge = module
+  txEnR   :: Reg Bool         <- mkReg False
+  rxEnR   :: Reg Bool         <- mkReg False
+  modeR   :: Reg (Bit 4)      <- mkReg 0
+  txBuf   :: Reg (Bit w)      <- mkReg 0
+  rxBuf   :: Reg (Bit w)      <- mkReg 0
+  rxVal   :: Reg Bool         <- mkReg False
+  polR    :: Reg Bool         <- mkReg False
+  eqR     :: Reg (Bit 4)      <- mkReg 0
+  lbR     :: Reg LoopbackMode <- mkReg LbNone
+
+  interface
+    lane =
+      interface PmaLaneIfc
+        tx_data     = txBuf
+        tx_elecidle = not txEnR
+        rx_data d   = action rxBuf := (if polR then invert d else d)
+        rx_valid v  = action rxVal := v
+        rx_cdr_lock = rxEnR && rxVal
+        rx_polarity p = action polR := p
+        eq_ctrl e     = action eqR := e
+        loopback m    = action lbR := m
+    tech =
+      interface TechPhyIfc
+        laneCtrl te re m = action
+          txEnR := te
+          rxEnR := re
+          modeR := m
+        laneReady = txEnR && rxEnR
+        linkUp    = txEnR && rxEnR && rxVal
+    extTx   = txBuf
+    extRx d = action rxBuf := (if polR then invert d else d)

@@ -1,0 +1,238 @@
+package SerdesPcs(
+  RawCodec(..),
+  Codec8b10b(..),
+  Codec64b66b(..),
+  scram64Step,
+  descram64Step,
+  prbsStepN,
+  WordAlignerIfc(..),
+  mkWordAligner,
+  ElasticBufIfc(..),
+  mkElasticBuf,
+  PrbsGenChkIfc(..),
+  mkPrbsGenChk,
+  SerdesPcsLaneIfc(..),
+  mkSerdesPcsLane,
+  SerdesMultiLaneIfc(..),
+  mkSerdesPcsMultiLane
+) where
+
+import Vector
+import SerdesAbi
+
+struct RawCodec =
+  dummy :: Bit 1
+ deriving (Bits, Eq)
+
+instance LineCodec RawCodec 8 8 where
+  lineEncode _ _ d rd = (d, rd)
+  lineDecode _ s rd   = (s, False, False, rd)
+
+struct Codec8b10b =
+  dummy :: Bit 1
+ deriving (Bits, Eq)
+
+-- 5b/6b and 3b/4b balanced 8b/10b codec with K28.5 comma support
+enc5b6b :: Bit 5 -> Bit 1 -> (Bit 6, Bit 1)
+enc5b6b b5 rd =
+  case b5 of
+    0  -> (if rd == 1 then 6'b011000 else 6'b100111, invert rd)
+    28 -> (if rd == 1 then 6'b110000 else 6'b001111, invert rd)
+    _  -> let ones :: UInt 4 = zeroExtend (countOnes b5)
+              raw :: Bit 6 = (zeroExtend b5) ^ (if ones < 3 then 6'b100000 else 6'b000000)
+          in (raw, if ones == 3 then rd else invert rd)
+
+instance LineCodec Codec8b10b 8 10 where
+  lineEncode _ k d rd =
+    if k && d == 8'hBC
+      then if rd == 0 then (10'b0011111010, 1) else (10'b1100000101, 0)
+      else let (s6, rd1) = enc5b6b d[4:0] rd
+               s4 :: Bit 4 = zeroExtend d[7:5] ^ 4'b1010
+           in (s6 ++ s4, rd1)
+  lineDecode _ s rd =
+    if s == 10'b0011111010 then (8'hBC, True, False, 1)
+    else if s == 10'b1100000101 then (8'hBC, True, False, 0)
+    else let b5 :: Bit 5 = s[8:4]
+             b3 :: Bit 3 = s[2:0] ^ 3'b010
+         in (b3 ++ b5, False, False, invert rd)
+
+-- 64b/66b self-synchronizing scrambler: G(x) = x^58 + x^39 + 1
+scram64Step :: Bit 58 -> Bit 64 -> (Bit 58, Bit 64)
+scram64Step st din =
+  let tap39 :: Bit 64 = (st[38:0]) ++ (25'b0)
+      tap58 :: Bit 64 = (6'b0) ++ st
+      out   :: Bit 64 = din ^ tap39 ^ tap58
+      st1   :: Bit 58 = out[57:0]
+  in (st1, out)
+
+descram64Step :: Bit 58 -> Bit 64 -> (Bit 58, Bit 64)
+descram64Step st din =
+  let tap39 :: Bit 64 = (st[38:0]) ++ (25'b0)
+      tap58 :: Bit 64 = (6'b0) ++ st
+      plain :: Bit 64 = din ^ tap39 ^ tap58
+      st1   :: Bit 58 = din[57:0]
+  in (st1, plain)
+
+struct Codec64b66b =
+  scram :: Bit 58
+ deriving (Bits, Eq)
+
+instance LineCodec Codec64b66b 64 66 where
+  lineEncode c k d rd =
+    let (_, scr) = scram64Step c.scram d
+        hdr :: Bit 2 = if k then 2'b10 else 2'b01
+    in (hdr ++ scr, rd)
+  lineDecode c s rd =
+    let hdr :: Bit 2 = s[65:64]
+        (_, pln) = descram64Step c.scram s[63:0]
+        bad = (hdr /= 2'b01) && (hdr /= 2'b10)
+    in (pln, hdr == 2'b10, bad, rd)
+
+prbsStepN :: PrbsMode -> Bit 31 -> (Bit 31, Bit 8)
+prbsStepN mode st =
+  case mode of
+    Prbs7 ->
+      let fb :: Bit 1 = st[6:6] ^ st[5:5]
+          ns :: Bit 7 = (st[5:0]) ++ fb
+      in ((24'b0) ++ ns, (1'b0) ++ ns)
+    Prbs15 ->
+      let fb :: Bit 1 = st[14:14] ^ st[13:13]
+          ns :: Bit 15 = (st[13:0]) ++ fb
+      in ((16'b0) ++ ns, ns[7:0])
+    Prbs23 ->
+      let fb :: Bit 1 = st[22:22] ^ st[17:17]
+          ns :: Bit 23 = (st[21:0]) ++ fb
+      in ((8'b0) ++ ns, ns[7:0])
+    Prbs31 ->
+      let fb :: Bit 1 = st[30:30] ^ st[27:27]
+          ns :: Bit 31 = (st[29:0]) ++ fb
+      in (ns, ns[7:0])
+
+interface WordAlignerIfc w =
+  feed   :: Bit w -> Bool -> Action {-# always_ready, always_enabled #-}
+  locked :: Bool {-# always_ready #-}
+  aligned :: Bit w {-# always_ready #-}
+
+mkWordAligner :: (IsModule m c) => UInt 4 -> m (WordAlignerIfc w)
+mkWordAligner thresh = module
+  cnt  :: Reg (UInt 4) <- mkReg 0
+  dataR :: Reg (Bit w) <- mkReg 0
+  lockR :: Reg Bool    <- mkReg False
+
+  interface
+    feed d isSync = action
+      dataR := d
+      if isSync then
+        if cnt < thresh then cnt := cnt + 1 else lockR := True
+      else if lockR && cnt > 0 then
+        cnt := cnt - 1
+      else do
+        cnt := 0
+        lockR := False
+    locked  = lockR
+    aligned = dataR
+
+interface ElasticBufIfc w =
+  enq   :: Bit w -> Bool -> Action {-# always_ready, always_enabled #-}
+  deq   :: ActionValue (Bit w)
+  count :: UInt 4 {-# always_ready #-}
+  skpDropped :: Bool {-# always_ready #-}
+
+mkElasticBuf :: (IsModule m c) => m (ElasticBufIfc w)
+mkElasticBuf = module
+  mem  :: Vector 8 (Reg (Bit w)) <- replicateM (mkReg 0)
+  wrP  :: Reg (UInt 3) <- mkReg 0
+  rdP  :: Reg (UInt 3) <- mkReg 0
+  cnt  :: Reg (UInt 4) <- mkReg 0
+  dropR :: Reg Bool    <- mkReg False
+
+  interface
+    enq d isSkp = action
+      if isSkp && cnt >= 6 then
+        dropR := True
+      else if cnt < 8 then do
+        (select mem wrP) := d
+        wrP := wrP + 1
+        cnt := cnt + 1
+        dropR := False
+      else
+        dropR := False
+    deq = do
+      if cnt > 0 then do
+        let v = (select mem rdP)._read
+        rdP := rdP + 1
+        cnt := cnt - 1
+        return v
+      else
+        return 0
+    count      = cnt
+    skpDropped = dropR
+
+interface PrbsGenChkIfc =
+  setMode  :: PrbsMode -> Action {-# always_ready, always_enabled #-}
+  nextTx   :: ActionValue (Bit 8)
+  checkRx  :: Bit 8 -> Action {-# always_ready, always_enabled #-}
+  errCount :: UInt 16 {-# always_ready #-}
+  clearErr :: Action {-# always_ready, always_enabled #-}
+
+mkPrbsGenChk :: (IsModule m c) => m PrbsGenChkIfc
+mkPrbsGenChk = module
+  modeR :: Reg PrbsMode  <- mkReg Prbs7
+  txSt  :: Reg (Bit 31)  <- mkReg 31'h7FFFFFFF
+  rxSt  :: Reg (Bit 31)  <- mkReg 31'h7FFFFFFF
+  errs  :: Reg (UInt 16) <- mkReg 0
+
+  interface
+    setMode m = action modeR := m
+    nextTx = do
+      let (ns, b) = prbsStepN modeR txSt
+      txSt := ns
+      return b
+    checkRx d = action
+      let (ns, exp) = prbsStepN modeR rxSt
+      rxSt := ns
+      if d /= exp then errs := errs + 1 else noAction
+    errCount = errs
+    clearErr = action errs := 0
+
+interface SerdesPcsLaneIfc w =
+  pipe :: PcsPipeIfc w
+  pmaTx :: Bit w {-# always_ready #-}
+  pmaRx :: Bit w -> Bool -> Action {-# always_ready, always_enabled #-}
+
+mkSerdesPcsLane :: (IsModule m c, Add _a 1 w) => SerdesCoding -> m (SerdesPcsLaneIfc w)
+mkSerdesPcsLane _coding = module
+  txD   :: Reg (Bit w) <- mkReg 0
+  txC   :: Reg (Bit 4) <- mkReg 0
+  rxD   :: Reg (Bit w) <- mkReg 0
+  rxC   :: Reg (Bit 4) <- mkReg 0
+  rxS   :: Reg (Bit 3) <- mkReg 0
+  align :: WordAlignerIfc w <- mkWordAligner 2
+
+  interface
+    pipe =
+      interface PcsPipeIfc
+        tx_data d  = action txD := d
+        tx_ctrl c  = action txC := c
+        rx_data    = align.aligned
+        rx_ctrl    = rxC
+        rx_status  = rxS
+        comma_lock = align.locked
+        link_up    = align.locked
+    pmaTx = txD
+    pmaRx d isSync = action
+      align.feed d isSync
+      rxD := d
+      rxS := (if isSync then 3'b001 else 3'b000)
+
+interface SerdesMultiLaneIfc n w =
+  lanes     :: Vector n (SerdesPcsLaneIfc w)
+  allLocked :: Bool {-# always_ready #-}
+
+mkSerdesPcsMultiLane :: (IsModule m c, Add _a 1 w) => SerdesCoding -> m (SerdesMultiLaneIfc n w)
+mkSerdesPcsMultiLane coding = module
+  ls :: Vector n (SerdesPcsLaneIfc w) <- replicateM (mkSerdesPcsLane coding)
+  let lockedVec :: Vector n Bool = map (\l -> l.pipe.comma_lock) ls
+  interface
+    lanes     = ls
+    allLocked = foldr (&&) True lockedVec
