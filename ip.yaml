@@ -4,6 +4,7 @@ spec: '2.0'
 kind: library
 layer: L2
 lang:
+- bh
 - bsv
 deps:
   xrabi: ^0.1
