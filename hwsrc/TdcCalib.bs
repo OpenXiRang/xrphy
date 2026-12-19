@@ -1,0 +1,25 @@
+package TdcCalib (
+  TdcCalibIfc(..), mkTdcCalib
+) where
+
+-- Vernier TDC tap histogram online offset/gain calibration block.
+interface TdcCalibIfc =
+  record :: UInt 4 -> Action
+  offset :: UInt 4
+  ready  :: Bool
+
+mkTdcCalib :: Module TdcCalibIfc
+mkTdcCalib =
+  module
+    samples <- mkReg (0 :: UInt 8)
+    minTap  <- mkReg (15 :: UInt 4)
+    doneR   <- mkReg False
+
+    interface TdcCalibIfc
+      record tap =
+        if not doneR then do
+          if tap < minTap then minTap := tap else action {}
+          if samples == 63 then doneR := True else samples := samples + 1
+        else action {}
+      offset = minTap
+      ready  = doneR

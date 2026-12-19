@@ -1,0 +1,49 @@
+package TrngHealth90B (
+  TrngHealthIfc(..), mkTrngHealth90B
+) where
+
+-- NIST SP 800-90B continuous health tests (RCT + APT) gating raw ring-oscillator entropy.
+interface TrngHealthIfc =
+  feedSample  :: Bit 8 -> Action
+  entropyOk   :: Bool
+  rctFault    :: Bool
+  aptFault    :: Bool
+
+mkTrngHealth90B :: UInt 8 -> UInt 10 -> Module TrngHealthIfc
+mkTrngHealth90B rctCutoff aptCutoff =
+  module
+    lastS   <- mkReg (0 :: Bit 8)
+    rctCnt  <- mkReg (1 :: UInt 8)
+    aptRef  <- mkReg (0 :: Bit 8)
+    aptIdx  <- mkReg (0 :: UInt 10)
+    aptCnt  <- mkReg (1 :: UInt 10)
+    rctErr  <- mkReg False
+    aptErr  <- mkReg False
+
+    interface TrngHealthIfc
+      feedSample s = do
+        -- Repetition Count Test (RCT)
+        if s == lastS then do
+          let nr = rctCnt + 1
+          rctCnt := nr
+          if nr >= rctCutoff then rctErr := True else action {}
+        else do
+          lastS  := s
+          rctCnt := 1
+        -- Adaptive Proportion Test (APT, window 512)
+        if aptIdx == 0 then do
+          aptRef := s
+          aptCnt := 1
+          aptIdx := 1
+        else do
+          let na = if s == aptRef then aptCnt + 1 else aptCnt
+          if na >= aptCutoff then aptErr := True else action {}
+          if aptIdx == 511 then do
+            aptIdx := 0
+            aptCnt := 1
+          else do
+            aptIdx := aptIdx + 1
+            aptCnt := na
+      entropyOk = not rctErr && not aptErr
+      rctFault  = rctErr
+      aptFault  = aptErr

@@ -1,0 +1,29 @@
+package DldoLoop (
+  DldoIfc(..), mkDldoLoop
+) where
+
+-- Digital LDO multi-phase thermometer power-stage controller with overcurrent shutoff.
+interface DldoIfc phases =
+  step       :: Bool -> Bool -> Action
+  activeMask :: Bit phases
+  faulted    :: Bool
+
+mkDldoLoop :: (Add 1 _p phases) => Module (DldoIfc phases)
+mkDldoLoop =
+  module
+    maskR <- mkReg (0 :: Bit phases)
+    fltR  <- mkReg False
+
+    interface DldoIfc
+      step voutLow overCurrent =
+        if overCurrent then do
+          maskR := 0
+          fltR  := True
+        else if not fltR then do
+          if voutLow then
+            maskR := (maskR << 1) | 1
+          else
+            maskR := maskR >> 1
+        else action {}
+      activeMask = maskR
+      faulted    = fltR

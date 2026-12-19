@@ -1,0 +1,41 @@
+package AdpllCtrl (
+  AdpllIfc(..), mkAdpllCtrl
+) where
+
+-- All-digital PLL proportional-integral loop filter driving TechDelayLineIfc / TechRingOscIfc.
+interface AdpllIfc =
+  step      :: Int 16 -> Bool -> Action
+  dcoCode   :: UInt 12
+  locked    :: Bool
+
+mkAdpllCtrl :: UInt 4 -> UInt 4 -> Module AdpllIfc
+mkAdpllCtrl kpShift kiShift =
+  module
+    integ <- mkReg (0 :: Int 24)
+    codeR <- mkReg (2048 :: UInt 12)
+    lockR <- mkReg False
+    goodC <- mkReg (0 :: UInt 4)
+
+    interface AdpllIfc
+      step phaseErr en =
+        if en then do
+          let eExt :: Int 24
+              eExt = extend phaseErr
+              pTerm = eExt >> kpShift
+              iTerm = eExt >> kiShift
+              nextI = integ + iTerm
+              raw   = (2048 :: Int 24) + pTerm + nextI
+              clamped :: Bit 12
+              clamped = if raw < 0 then 0 else if raw > 4095 then 4095 else truncate (pack raw)
+          integ := nextI
+          codeR := unpack clamped
+          if phaseErr >= 0 - 4 && phaseErr <= 4 then do
+            let nc = if goodC == 15 then 15 else goodC + 1
+            goodC := nc
+            lockR := nc >= 8
+          else do
+            goodC := 0
+            lockR := False
+        else action {}
+      dcoCode = codeR
+      locked  = lockR

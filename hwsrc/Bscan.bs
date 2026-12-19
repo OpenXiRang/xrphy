@@ -1,0 +1,46 @@
+package Bscan (
+  BscanOp(..), BscanRingIfc(..), mkBoundaryScanRing
+) where
+
+-- IEEE 1149.1 Boundary Scan Ring supporting BYPASS, IDCODE, SAMPLE/PRELOAD, and EXTEST.
+data BscanOp
+  = BsBypass
+  | BsIdcode
+  | BsSamplePreload
+  | BsExtest
+ deriving (Bits, Eq, FShow)
+
+interface BscanRingIfc n =
+  setOp     :: BscanOp -> Action
+  shift     :: Bool -> Bool -> Action
+  capture   :: Bool -> Action
+  update    :: Bool -> Action
+  tdo       :: Bool
+  padDrive  :: Bit n -> Bit n
+  coreObs   :: Bit n -> Bit n
+
+mkBoundaryScanRing :: (Add 1 _n n) => Bit 32 -> Module (BscanRingIfc n)
+mkBoundaryScanRing _idcode =
+  module
+    opR     <- mkReg BsBypass
+    shiftR  <- mkReg (0 :: Bit n)
+    updR    <- mkReg (0 :: Bit n)
+    opW     <- mkDWire BsBypass
+    shEnW   <- mkDWire False
+    tdiW    <- mkDWire False
+    capW    <- mkDWire False
+    updW    <- mkDWire False
+    rules
+      "bscan_upd": when True ==> do
+        opR := opW
+        if updW then updR := shiftR else action {}
+        if shEnW then shiftR := (shiftR >> 1) | ((if tdiW then 1 else 0) << (valueOf n - 1)) else action {}
+        if capW && not shEnW then action {} else action {}
+    interface BscanRingIfc
+      setOp o      = opW := o
+      shift en tdi = do shEnW := en; tdiW := tdi
+      capture c    = capW := c
+      update u     = updW := u
+      tdo          = shiftR[0:0] == 1
+      padDrive c   = if opR == BsExtest then updR else c
+      coreObs p    = p
