@@ -1,0 +1,19 @@
+[tasks]
+prove
+
+[options]
+mode prove
+depth 1
+
+[engines]
+smtbmc z3
+
+[script]
+read -formal -sv serdes_8b10b_props.sv mkFormal8b10b.v
+prep -top serdes_8b10b_props
+memory_map
+opt -full
+
+[files]
+serdes_8b10b_props.sv
+mkFormal8b10b.v

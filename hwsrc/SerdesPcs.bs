@@ -1,15 +1,28 @@
--- Status: RC/RFC (provisional SerDes PMA/PCS; to be frozen during next full-architecture alignment)
 package SerdesPcs(
   RawCodec(..),
   Codec8b10b(..),
+  CodecTmds(..),
   Codec64b66b(..),
+  Codec128b130b(..),
+  CodecBmc(..),
+  CodecDataStrobe(..),
   scram64Step,
   descram64Step,
+  scram128Step,
+  descram128Step,
   prbsStepN,
+  GearboxIfc(..),
+  mkGearbox64to66,
+  mkGearbox66to64,
   WordAlignerIfc(..),
   mkWordAligner,
+  BlockLock66Ifc(..),
+  mkBlockLock66,
   ElasticBufIfc(..),
   mkElasticBuf,
+  mkSkpElasticBuf,
+  LaneDeskewIfc(..),
+  mkLaneDeskew,
   PrbsGenChkIfc(..),
   mkPrbsGenChk,
   SerdesPcsLaneIfc(..),
@@ -20,44 +33,105 @@ package SerdesPcs(
 
 import Vector
 import SerdesAbi
+import Code8b10b
 
+-- 1. Zero-state raw passthrough codec.
 struct RawCodec =
-  dummy :: Bit 1
+  tag :: Bit 0
  deriving (Bits, Eq)
 
-instance LineCodec RawCodec 8 8 where
-  lineEncode _ _ d rd = (d, rd)
-  lineDecode _ s rd   = (s, False, False, rd)
+instance LineCodec RawCodec (Bit 0) 8 8 where
+  codecInit _          = 0
+  lineEncode _ _ d st  = CodecStepOut { sym = d; next = st }
+  lineDecode _ s st    = CodecDecOut { dat = s; isK = False; err = False; next = st }
 
+-- 2. Full IEEE 802.3 Widmer-Franaszek 8b/10b codec (1-bit RD state).
 struct Codec8b10b =
-  dummy :: Bit 1
+  tag :: Bit 0
  deriving (Bits, Eq)
 
--- 5b/6b and 3b/4b balanced 8b/10b codec with K28.5 comma support
-enc5b6b :: Bit 5 -> Bit 1 -> (Bit 6, Bit 1)
-enc5b6b b5 rd =
-  case b5 of
-    0  -> (if rd == 1 then 6'b011000 else 6'b100111, invert rd)
-    28 -> (if rd == 1 then 6'b110000 else 6'b001111, invert rd)
-    _  -> let ones :: UInt 4 = zeroExtend (countOnes b5)
-              raw :: Bit 6 = (zeroExtend b5) ^ (if ones < 3 then 6'b100000 else 6'b000000)
-          in (raw, if ones == 3 then rd else invert rd)
-
-instance LineCodec Codec8b10b 8 10 where
+instance LineCodec Codec8b10b (Bit 1) 8 10 where
+  codecInit _ = 0
   lineEncode _ k d rd =
-    if k && d == 8'hBC
-      then if rd == 0 then (10'b0011111010, 1) else (10'b1100000101, 0)
-      else let (s6, rd1) = enc5b6b d[4:0] rd
-               s4 :: Bit 4 = zeroExtend d[7:5] ^ 4'b1010
-           in (s6 ++ s4, rd1)
+    let o :: EncOut = encode8b10b d k rd
+    in CodecStepOut { sym = o.sym; next = o.rd }
   lineDecode _ s rd =
-    if s == 10'b0011111010 then (8'hBC, True, False, 1)
-    else if s == 10'b1100000101 then (8'hBC, True, False, 0)
-    else let b5 :: Bit 5 = s[8:4]
-             b3 :: Bit 3 = s[2:0] ^ 3'b010
-         in (b3 ++ b5, False, False, invert rd)
+    let o :: DecOut = decode8b10b s rd
+    in CodecDecOut { dat = o.dat; isK = o.isk; err = o.err; next = o.rd }
 
--- 64b/66b self-synchronizing scrambler: G(x) = x^58 + x^39 + 1
+-- 3. HDMI/DVI TMDS 8b/10b transition-minimized codec (5-bit signed DC-balance state).
+struct CodecTmds =
+  tag :: Bit 0
+ deriving (Bits, Eq)
+
+tmdsStage1 :: Bit 8 -> Bit 9
+tmdsStage1 d =
+  let ones :: UInt 4 = zeroExtend (countOnes d)
+      useXnor = (ones > 4) || (ones == 4 && d[0:0] == 0)
+      b0 = d[0:0]
+      b1 = if useXnor then invert (b0 ^ d[1:1]) else (b0 ^ d[1:1])
+      b2 = if useXnor then invert (b1 ^ d[2:2]) else (b1 ^ d[2:2])
+      b3 = if useXnor then invert (b2 ^ d[3:3]) else (b2 ^ d[3:3])
+      b4 = if useXnor then invert (b3 ^ d[4:4]) else (b3 ^ d[4:4])
+      b5 = if useXnor then invert (b4 ^ d[5:5]) else (b4 ^ d[5:5])
+      b6 = if useXnor then invert (b5 ^ d[6:6]) else (b5 ^ d[6:6])
+      b7 = if useXnor then invert (b6 ^ d[7:7]) else (b6 ^ d[7:7])
+      b8 = if useXnor then 1'b0 else 1'b1
+  in b8 ++ b7 ++ b6 ++ b5 ++ b4 ++ b3 ++ b2 ++ b1 ++ b0
+
+instance LineCodec CodecTmds (Bit 5) 8 10 where
+  codecInit _ = 0
+  lineEncode _ isCtrl d cntRaw =
+    if isCtrl then
+      let ctrlSym :: Bit 10 = case d[1:0] of
+            2'b00 -> 10'b1101010100
+            2'b01 -> 10'b0010101011
+            2'b10 -> 10'b0101010100
+            2'b11 -> 10'b1010101011
+      in CodecStepOut { sym = ctrlSym; next = 0 }
+    else
+      let qm :: Bit 9 = tmdsStage1 d
+          cnt :: Int 6 = signExtend (unpack cntRaw)
+          n1b :: Bit 6 = zeroExtend (pack (countOnes qm[7:0]))
+          n1 :: Int 6 = unpack n1b
+          n0 :: Int 6 = 8 - n1
+          diff :: Int 6 = n1 - n0
+          qm8 :: Bit 1 = qm[8:8]
+          qPair :: (Bit 10, Int 6)
+          qPair =
+            if cnt == 0 || diff == 0 then
+              ( (invert qm8) ++ qm8 ++ (if qm8 == 0 then invert qm[7:0] else qm[7:0]),
+                if qm8 == 0 then cnt - diff else cnt + diff )
+            else if (cnt > 0 && diff > 0) || (cnt < 0 && diff < 0) then
+              ( 1'b1 ++ qm8 ++ invert qm[7:0],
+                cnt + (if qm8 == 1 then 2 else 0) - diff )
+            else
+              ( 1'b0 ++ qm8 ++ qm[7:0],
+                cnt - (if qm8 == 0 then 2 else 0) + diff )
+          (qout, ncnt) = qPair
+      in CodecStepOut { sym = qout; next = truncate (pack ncnt) }
+  lineDecode _ s cntRaw =
+    let inv = s[9:9] == 1
+        useXnor = s[8:8] == 0
+        q :: Bit 8 = if inv then invert s[7:0] else s[7:0]
+        d0 = q[0:0]
+        d1 = if useXnor then invert (q[1:1] ^ q[0:0]) else (q[1:1] ^ q[0:0])
+        d2 = if useXnor then invert (q[2:2] ^ q[1:1]) else (q[2:2] ^ q[1:1])
+        d3 = if useXnor then invert (q[3:3] ^ q[2:2]) else (q[3:3] ^ q[2:2])
+        d4 = if useXnor then invert (q[4:4] ^ q[3:3]) else (q[4:4] ^ q[3:3])
+        d5 = if useXnor then invert (q[5:5] ^ q[4:4]) else (q[5:5] ^ q[4:4])
+        d6 = if useXnor then invert (q[6:6] ^ q[5:5]) else (q[6:6] ^ q[5:5])
+        d7 = if useXnor then invert (q[7:7] ^ q[6:6]) else (q[7:7] ^ q[6:6])
+        ctrlHit = s == 10'b1101010100 || s == 10'b0010101011 || s == 10'b0101010100 || s == 10'b1010101011
+        ctrlVal :: Bit 8 = case s of
+          10'b1101010100 -> 8'h00
+          10'b0010101011 -> 8'h01
+          10'b0101010100 -> 8'h02
+          _              -> 8'h03
+    in if ctrlHit then CodecDecOut { dat = ctrlVal; isK = True; err = False; next = 0 }
+       else CodecDecOut { dat = d7 ++ d6 ++ d5 ++ d4 ++ d3 ++ d2 ++ d1 ++ d0; isK = False; err = False; next = cntRaw }
+
+-- 4. 64b/66b self-synchronizing scrambler: G(x) = x^58 + x^39 + 1 (advances 58-bit state!).
 scram64Step :: Bit 58 -> Bit 64 -> (Bit 58, Bit 64)
 scram64Step st din =
   let tap39 :: Bit 64 = (st[38:0]) ++ (25'b0)
@@ -75,20 +149,93 @@ descram64Step st din =
   in (st1, plain)
 
 struct Codec64b66b =
-  scram :: Bit 58
+  tag :: Bit 0
  deriving (Bits, Eq)
 
-instance LineCodec Codec64b66b 64 66 where
-  lineEncode c k d rd =
-    let (_, scr) = scram64Step c.scram d
+instance LineCodec Codec64b66b (Bit 58) 64 66 where
+  codecInit _ = 58'h3FF_FFFF_FFFF_FFFF
+  lineEncode _ k d st =
+    let (st1, scr) = scram64Step st d
         hdr :: Bit 2 = if k then 2'b10 else 2'b01
-    in (hdr ++ scr, rd)
-  lineDecode c s rd =
+    in CodecStepOut { sym = hdr ++ scr; next = st1 }
+  lineDecode _ s st =
     let hdr :: Bit 2 = s[65:64]
-        (_, pln) = descram64Step c.scram s[63:0]
+        (st1, pln) = descram64Step st s[63:0]
         bad = (hdr /= 2'b01) && (hdr /= 2'b10)
-    in (pln, hdr == 2'b10, bad, rd)
+    in CodecDecOut { dat = pln; isK = (hdr == 2'b10); err = bad; next = st1 }
 
+-- 5. 128b/130b self-synchronizing scrambler: G(x) = 1 + x^18 + x^23.
+scram128Step :: Bit 23 -> Bit 128 -> (Bit 23, Bit 128)
+scram128Step st din =
+  let tap18 :: Bit 128 = (st[17:0]) ++ (110'b0)
+      tap23 :: Bit 128 = (105'b0) ++ st
+      out   :: Bit 128 = din ^ tap18 ^ tap23
+      st1   :: Bit 23  = out[22:0]
+  in (st1, out)
+
+descram128Step :: Bit 23 -> Bit 128 -> (Bit 23, Bit 128)
+descram128Step st din =
+  let tap18 :: Bit 128 = (st[17:0]) ++ (110'b0)
+      tap23 :: Bit 128 = (105'b0) ++ st
+      plain :: Bit 128 = din ^ tap18 ^ tap23
+      st1   :: Bit 23  = din[22:0]
+  in (st1, plain)
+
+struct Codec128b130b =
+  tag :: Bit 0
+ deriving (Bits, Eq)
+
+instance LineCodec Codec128b130b (Bit 23) 128 130 where
+  codecInit _ = 23'h1DBFBC
+  lineEncode _ isOs d st =
+    let (st1, scr) = scram128Step st d
+        hdr :: Bit 2 = if isOs then 2'b01 else 2'b10
+    in CodecStepOut { sym = hdr ++ scr; next = st1 }
+  lineDecode _ s st =
+    let hdr :: Bit 2 = s[129:128]
+        (st1, pln) = descram128Step st s[127:0]
+        bad = (hdr /= 2'b01) && (hdr /= 2'b10)
+    in CodecDecOut { dat = pln; isK = (hdr == 2'b01); err = bad; next = st1 }
+
+-- 6. USB Type-C PD Biphase Mark Code (1 -> 2, 1-bit previous output level).
+struct CodecBmc =
+  tag :: Bit 0
+ deriving (Bits, Eq)
+
+instance LineCodec CodecBmc (Bit 1) 1 2 where
+  codecInit _ = 0
+  lineEncode _ _ d prev =
+    let first  = invert prev
+        second = if d == 1 then invert first else first
+    in CodecStepOut { sym = first ++ second; next = second }
+  lineDecode _ s prev =
+    let first  = s[1:1]
+        second = s[0:0]
+        edgeOk = first /= prev
+        bitVal = if second /= first then 1'b1 else 1'b0
+    in CodecDecOut { dat = bitVal; isK = False; err = not edgeOk; next = second }
+
+-- 7. SpaceWire Data-Strobe encoding (1 -> 2, 2-bit {prevD, prevS} state).
+struct CodecDataStrobe =
+  tag :: Bit 0
+ deriving (Bits, Eq)
+
+instance LineCodec CodecDataStrobe (Bit 2) 1 2 where
+  codecInit _ = 0
+  lineEncode _ _ d prev =
+    let prevD = prev[1:1]
+        prevS = prev[0:0]
+        nextS = if d == prevD then invert prevS else prevS
+    in CodecStepOut { sym = d ++ nextS; next = d ++ nextS }
+  lineDecode _ s prev =
+    let curD  = s[1:1]
+        curS  = s[0:0]
+        prevD = prev[1:1]
+        prevS = prev[0:0]
+        validEdge = (curD /= prevD) /= (curS /= prevS)
+    in CodecDecOut { dat = curD; isK = False; err = not validEdge; next = s }
+
+-- PRBS-7/15/23/31 byte-step generator/checker.
 prbsStepN :: PrbsMode -> Bit 31 -> (Bit 31, Bit 8)
 prbsStepN mode st =
   case mode of
@@ -109,17 +256,75 @@ prbsStepN mode st =
           ns :: Bit 31 = (st[29:0]) ++ fb
       in (ns, ns[7:0])
 
+-- Lossless 64b <-> 66b gearbox (valid/ready flow controlled).
+interface GearboxIfc inW outW =
+  enq      :: Bit inW -> Action
+  canEnq   :: Bool {-# always_ready #-}
+  outValid :: Bool {-# always_ready #-}
+  outData  :: Bit outW {-# always_ready #-}
+  deq      :: Action
+
+mkGearbox64to66 :: (IsModule m c) => m (GearboxIfc 64 66)
+mkGearbox64to66 = module
+  acc  :: Reg (Bit 132)  <- mkReg 0
+  cnt  :: Reg (UInt 8)   <- mkReg 0
+  enqW :: RWire (Bit 64) <- mkRWire
+  deqW :: PulseWire      <- mkPulseWire
+  rules
+    "gb64_step": when True ==> action
+      let acc1 :: Bit 132 = if deqW then acc >> 66 else acc
+          cnt1 :: UInt 8  = if deqW then cnt - 66 else cnt
+      case enqW.wget of
+        Just d -> do
+          let shifted :: Bit 132 = (zeroExtend d) << cnt1
+          acc := acc1 | shifted
+          cnt := cnt1 + 64
+        Nothing -> do
+          acc := acc1
+          cnt := cnt1
+  interface
+    enq d = (enqW.wset d) when (cnt <= 68)
+    canEnq   = cnt <= 68
+    outValid = cnt >= 66
+    outData  = acc[65:0]
+    deq = deqW.send when (cnt >= 66)
+
+mkGearbox66to64 :: (IsModule m c) => m (GearboxIfc 66 64)
+mkGearbox66to64 = module
+  acc  :: Reg (Bit 132)  <- mkReg 0
+  cnt  :: Reg (UInt 8)   <- mkReg 0
+  enqW :: RWire (Bit 66) <- mkRWire
+  deqW :: PulseWire      <- mkPulseWire
+  rules
+    "gb66_step": when True ==> action
+      let acc1 :: Bit 132 = if deqW then acc >> 64 else acc
+          cnt1 :: UInt 8  = if deqW then cnt - 64 else cnt
+      case enqW.wget of
+        Just d -> do
+          let shifted :: Bit 132 = (zeroExtend d) << cnt1
+          acc := acc1 | shifted
+          cnt := cnt1 + 66
+        Nothing -> do
+          acc := acc1
+          cnt := cnt1
+  interface
+    enq d = (enqW.wset d) when (cnt <= 66)
+    canEnq   = cnt <= 66
+    outValid = cnt >= 64
+    outData  = acc[63:0]
+    deq = deqW.send when (cnt >= 64)
+
+-- Word aligner with programmable sync-hit hysteresis.
 interface WordAlignerIfc w =
-  feed   :: Bit w -> Bool -> Action {-# always_ready, always_enabled #-}
-  locked :: Bool {-# always_ready #-}
+  feed    :: Bit w -> Bool -> Action {-# always_ready, always_enabled #-}
+  locked  :: Bool {-# always_ready #-}
   aligned :: Bit w {-# always_ready #-}
 
 mkWordAligner :: (IsModule m c) => UInt 4 -> m (WordAlignerIfc w)
 mkWordAligner thresh = module
-  cnt  :: Reg (UInt 4) <- mkReg 0
-  dataR :: Reg (Bit w) <- mkReg 0
-  lockR :: Reg Bool    <- mkReg False
-
+  cnt   :: Reg (UInt 4) <- mkReg 0
+  dataR :: Reg (Bit w)  <- mkReg 0
+  lockR :: Reg Bool     <- mkReg False
   interface
     feed d isSync = action
       dataR := d
@@ -133,41 +338,126 @@ mkWordAligner thresh = module
     locked  = lockR
     aligned = dataR
 
+-- IEEE 802.3 Clause 49 66b block-lock FSM (valid headers are 2'b01 or 2'b10).
+interface BlockLock66Ifc =
+  feedHdr :: Bit 2 -> Action {-# always_ready, always_enabled #-}
+  locked  :: Bool {-# always_ready #-}
+  slip    :: Bool {-# always_ready #-}
+
+mkBlockLock66 :: (IsModule m c) => m BlockLock66Ifc
+mkBlockLock66 = module
+  shCnt    :: Reg (UInt 7) <- mkReg 0
+  shInvCnt :: Reg (UInt 5) <- mkReg 0
+  lockR    :: Reg Bool     <- mkReg False
+  slipR    :: Reg Bool     <- mkReg False
+  interface
+    feedHdr h = action
+      let good = (h == 2'b01) || (h == 2'b10)
+      if good then do
+        slipR := False
+        if not lockR then
+          if shCnt >= 63 then do
+            lockR    := True
+            shCnt    := 0
+            shInvCnt := 0
+          else
+            shCnt := shCnt + 1
+        else if shCnt >= 63 then do
+          shCnt    := 0
+          shInvCnt := 0
+        else
+          shCnt := shCnt + 1
+      else do
+        if not lockR then do
+          slipR := True
+          shCnt := 0
+        else if shInvCnt >= 15 then do
+          lockR    := False
+          slipR    := True
+          shCnt    := 0
+          shInvCnt := 0
+        else do
+          slipR    := False
+          shInvCnt := shInvCnt + 1
+    locked = lockR
+    slip   = slipR
+
+-- Single-clock and SKP-compensating elastic buffers.
 interface ElasticBufIfc w =
-  enq   :: Bit w -> Bool -> Action {-# always_ready, always_enabled #-}
-  deq   :: ActionValue (Bit w)
-  count :: UInt 4 {-# always_ready #-}
+  enq        :: Bit w -> Bool -> Action {-# always_ready, always_enabled #-}
+  deq        :: ActionValue (Bit w)
+  count      :: UInt 4 {-# always_ready #-}
   skpDropped :: Bool {-# always_ready #-}
+  overflow   :: Bool {-# always_ready #-}
+  underflow  :: Bool {-# always_ready #-}
 
 mkElasticBuf :: (IsModule m c) => m (ElasticBufIfc w)
-mkElasticBuf = module
-  mem  :: Vector 8 (Reg (Bit w)) <- replicateM (mkReg 0)
-  wrP  :: Reg (UInt 3) <- mkReg 0
-  rdP  :: Reg (UInt 3) <- mkReg 0
-  cnt  :: Reg (UInt 4) <- mkReg 0
-  dropR :: Reg Bool    <- mkReg False
+mkElasticBuf = mkSkpElasticBuf
 
+mkSkpElasticBuf :: (IsModule m c) => m (ElasticBufIfc w)
+mkSkpElasticBuf = module
+  mem   :: Vector 8 (Reg (Bit w)) <- replicateM (mkReg 0)
+  wrP   :: Reg (UInt 3) <- mkReg 0
+  rdP   :: Reg (UInt 3) <- mkReg 0
+  cnt   :: Reg (UInt 4) <- mkReg 0
+  dropR :: Reg Bool     <- mkReg False
+  ovfR  :: Reg Bool     <- mkReg False
+  udfR  :: Reg Bool     <- mkReg False
   interface
     enq d isSkp = action
-      if isSkp && cnt >= 6 then
+      if isSkp && cnt >= 6 then do
         dropR := True
+        ovfR  := False
       else if cnt < 8 then do
         (select mem wrP) := d
-        wrP := wrP + 1
-        cnt := cnt + 1
+        wrP   := wrP + 1
+        cnt   := cnt + 1
         dropR := False
-      else
+        ovfR  := False
+      else do
         dropR := False
+        ovfR  := True
     deq = do
       if cnt > 0 then do
         let v = (select mem rdP)._read
-        rdP := rdP + 1
-        cnt := cnt - 1
+        rdP  := rdP + 1
+        cnt  := cnt - 1
+        udfR := False
         return v
-      else
+      else do
+        udfR := True
         return 0
     count      = cnt
     skpDropped = dropR
+    overflow   = ovfR
+    underflow  = udfR
+
+-- Multi-lane deskew aligner aligning L lanes once every lane reports an alignment marker.
+interface LaneDeskewIfc n w =
+  feed        :: Vector n (Bit w) -> Bit n -> Action {-# always_ready, always_enabled #-}
+  aligned     :: Bool {-# always_ready #-}
+  outData     :: Vector n (Bit w) {-# always_ready #-}
+
+mkLaneDeskew :: (IsModule m c, Add 1 _a n) => m (LaneDeskewIfc n w)
+mkLaneDeskew = module
+  seenR    :: Reg (Bit n)            <- mkReg 0
+  bufR     :: Vector n (Reg (Bit w)) <- replicateM (mkReg 0)
+  alignedR :: Reg Bool               <- mkReg False
+  let wrOne :: Reg (Bit w) -> Bit w -> Bit 1 -> Action
+      wrOne r v m = if (m == 1) || alignedR then r := v else noAction
+  interface
+    feed d markers = action
+      let nextSeen :: Bit n = seenR | markers
+          allSeen  :: Bool  = (nextSeen == invert 0)
+          mVec :: Vector n (Bit 1) = unpack markers
+      joinActions (zipWith3 wrOne bufR d mVec)
+      if allSeen then do
+        alignedR := True
+        seenR    := nextSeen
+      else
+        seenR := nextSeen
+    aligned = alignedR
+    outData = map readReg bufR
 
 interface PrbsGenChkIfc =
   setMode  :: PrbsMode -> Action {-# always_ready, always_enabled #-}
@@ -182,7 +472,6 @@ mkPrbsGenChk = module
   txSt  :: Reg (Bit 31)  <- mkReg 31'h7FFFFFFF
   rxSt  :: Reg (Bit 31)  <- mkReg 31'h7FFFFFFF
   errs  :: Reg (UInt 16) <- mkReg 0
-
   interface
     setMode m = action modeR := m
     nextTx = do
@@ -197,7 +486,7 @@ mkPrbsGenChk = module
     clearErr = action errs := 0
 
 interface SerdesPcsLaneIfc w =
-  pipe :: PcsPipeIfc w
+  pipe  :: PcsPipeIfc w
   pmaTx :: Bit w {-# always_ready #-}
   pmaRx :: Bit w -> Bool -> Action {-# always_ready, always_enabled #-}
 
@@ -209,7 +498,6 @@ mkSerdesPcsLane _coding = module
   rxC   :: Reg (Bit 4) <- mkReg 0
   rxS   :: Reg (Bit 3) <- mkReg 0
   align :: WordAlignerIfc w <- mkWordAligner 2
-
   interface
     pipe =
       interface PcsPipeIfc

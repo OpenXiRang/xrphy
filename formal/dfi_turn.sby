@@ -1,0 +1,17 @@
+[tasks]
+prove
+
+[options]
+mode prove
+depth 12
+
+[engines]
+abc pdr
+
+[script]
+read -formal -sv dfi_turn_props.sv mkFormalDfiTurn.v
+prep -top dfi_turn_props
+
+[files]
+dfi_turn_props.sv
+mkFormalDfiTurn.v

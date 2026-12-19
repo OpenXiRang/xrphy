@@ -1,0 +1,235 @@
+package Code8b10b(
+  EncOut(..), DecOut(..), isK285, isValidK, encode8b10b, decode8b10b
+) where
+
+-- Factored IEEE 802.3 Clause 36 8b/10b codec (5b/6b + 3b/4b, 2048/2048 verified).
+struct EncOut =
+  sym :: Bit 10
+  rd  :: Bit 1
+ deriving (Bits, Eq, FShow)
+
+struct DecOut =
+  dat :: Bit 8
+  isk :: Bool
+  err :: Bool
+  rd  :: Bit 1
+ deriving (Bits, Eq, FShow)
+
+isK285 :: Bit 10 -> Bool
+isK285 s = s == 10'b0011111010 || s == 10'b1100000101
+
+isValidK :: Bit 8 -> Bool
+isValidK d =
+  case d of
+    0x1C -> True
+    0x3C -> True
+    0x5C -> True
+    0x7C -> True
+    0x9C -> True
+    0xBC -> True
+    0xDC -> True
+    0xFC -> True
+    0xF7 -> True
+    0xFB -> True
+    0xFD -> True
+    0xFE -> True
+    _ -> False
+
+enc5b6b :: Bit 5 -> Bit 1 -> Bool -> (Bit 6, Bit 1)
+enc5b6b v rd isK28 =
+  if isK28 then (if rd == 0 then (6'b001111, 1) else (6'b110000, 0))
+  else case v of
+    0 -> if rd == 0 then (6'b100111, 1) else (6'b011000, 0)
+    1 -> if rd == 0 then (6'b011101, 1) else (6'b100010, 0)
+    2 -> if rd == 0 then (6'b101101, 1) else (6'b010010, 0)
+    3 -> (6'b110001, rd)
+    4 -> if rd == 0 then (6'b110101, 1) else (6'b001010, 0)
+    5 -> (6'b101001, rd)
+    6 -> (6'b011001, rd)
+    7 -> if rd == 0 then (6'b111000, 0) else (6'b000111, 1)
+    8 -> if rd == 0 then (6'b111001, 1) else (6'b000110, 0)
+    9 -> (6'b100101, rd)
+    10 -> (6'b010101, rd)
+    11 -> (6'b110100, rd)
+    12 -> (6'b001101, rd)
+    13 -> (6'b101100, rd)
+    14 -> (6'b011100, rd)
+    15 -> if rd == 0 then (6'b010111, 1) else (6'b101000, 0)
+    16 -> if rd == 0 then (6'b011011, 1) else (6'b100100, 0)
+    17 -> (6'b100011, rd)
+    18 -> (6'b010011, rd)
+    19 -> (6'b110010, rd)
+    20 -> (6'b001011, rd)
+    21 -> (6'b101010, rd)
+    22 -> (6'b011010, rd)
+    23 -> if rd == 0 then (6'b111010, 1) else (6'b000101, 0)
+    24 -> if rd == 0 then (6'b110011, 1) else (6'b001100, 0)
+    25 -> (6'b100110, rd)
+    26 -> (6'b010110, rd)
+    27 -> if rd == 0 then (6'b110110, 1) else (6'b001001, 0)
+    28 -> (6'b001110, rd)
+    29 -> if rd == 0 then (6'b101110, 1) else (6'b010001, 0)
+    30 -> if rd == 0 then (6'b011110, 1) else (6'b100001, 0)
+    31 -> if rd == 0 then (6'b101011, 1) else (6'b010100, 0)
+
+enc3b4b :: Bit 3 -> Bit 1 -> Bit 1 -> Bool -> Bool -> Bit 5 -> (Bit 4, Bit 1)
+enc3b4b y rd0 rd1 isk isK28 x =
+  if isK28 then case y of
+    0 -> if rd0 == 0 then (4'b0100, 0) else (4'b1011, 1)
+    1 -> if rd0 == 0 then (4'b1001, 1) else (4'b0110, 0)
+    2 -> if rd0 == 0 then (4'b0101, 1) else (4'b1010, 0)
+    3 -> if rd0 == 0 then (4'b0011, 1) else (4'b1100, 0)
+    4 -> if rd0 == 0 then (4'b0010, 0) else (4'b1101, 1)
+    5 -> if rd0 == 0 then (4'b1010, 1) else (4'b0101, 0)
+    6 -> if rd0 == 0 then (4'b0110, 1) else (4'b1001, 0)
+    _ -> if rd0 == 0 then (4'b1000, 0) else (4'b0111, 1)
+  else
+    let useA7 = isk || (rd1 == 0 && (x == 17 || x == 18 || x == 20)) || (rd1 == 1 && (x == 11 || x == 13 || x == 14))
+    in case y of
+      0 -> if rd1 == 0 then (4'b1011, 1) else (4'b0100, 0)
+      1 -> (4'b1001, rd1)
+      2 -> (4'b0101, rd1)
+      3 -> if rd1 == 0 then (4'b1100, 0) else (4'b0011, 1)
+      4 -> if rd1 == 0 then (4'b1101, 1) else (4'b0010, 0)
+      5 -> (4'b1010, rd1)
+      6 -> (4'b0110, rd1)
+      _ -> if useA7 then (if rd1 == 0 then (4'b0111, 1) else (4'b1000, 0))
+                    else (if rd1 == 0 then (4'b1110, 1) else (4'b0001, 0))
+
+encode8b10b :: Bit 8 -> Bool -> Bit 1 -> EncOut
+encode8b10b d isk rd =
+  let x = d[4:0]; y = d[7:5]; isK28 = isk && (x == 28)
+      (s6, rd1) = enc5b6b x rd isK28
+      (s4, rd2) = enc3b4b y rd rd1 isk isK28 x
+  in EncOut { sym = s6 ++ s4; rd = rd2 }
+
+dec6 :: Bit 6 -> Bit 1 -> (Bit 5, Bool, Bool, Bit 1)
+dec6 s rd =
+  case (rd ++ s) of
+    7'b1000101 -> (23, False, True, 0)
+    7'b1000110 -> (8, False, True, 0)
+    7'b1000111 -> (7, False, True, 1)
+    7'b1001001 -> (27, False, True, 0)
+    7'b1001010 -> (4, False, True, 0)
+    7'b0001011 -> (20, False, True, 0)
+    7'b1001011 -> (20, False, True, 1)
+    7'b1001100 -> (24, False, True, 0)
+    7'b0001101 -> (12, False, True, 0)
+    7'b1001101 -> (12, False, True, 1)
+    7'b0001110 -> (28, False, True, 0)
+    7'b1001110 -> (28, False, True, 1)
+    7'b0001111 -> (28, True, True, 1)
+    7'b1010001 -> (29, False, True, 0)
+    7'b1010010 -> (2, False, True, 0)
+    7'b0010011 -> (18, False, True, 0)
+    7'b1010011 -> (18, False, True, 1)
+    7'b1010100 -> (31, False, True, 0)
+    7'b0010101 -> (10, False, True, 0)
+    7'b1010101 -> (10, False, True, 1)
+    7'b0010110 -> (26, False, True, 0)
+    7'b1010110 -> (26, False, True, 1)
+    7'b0010111 -> (15, False, True, 1)
+    7'b1011000 -> (0, False, True, 0)
+    7'b0011001 -> (6, False, True, 0)
+    7'b1011001 -> (6, False, True, 1)
+    7'b0011010 -> (22, False, True, 0)
+    7'b1011010 -> (22, False, True, 1)
+    7'b0011011 -> (16, False, True, 1)
+    7'b0011100 -> (14, False, True, 0)
+    7'b1011100 -> (14, False, True, 1)
+    7'b0011101 -> (1, False, True, 1)
+    7'b0011110 -> (30, False, True, 1)
+    7'b1100001 -> (30, False, True, 0)
+    7'b1100010 -> (1, False, True, 0)
+    7'b0100011 -> (17, False, True, 0)
+    7'b1100011 -> (17, False, True, 1)
+    7'b1100100 -> (16, False, True, 0)
+    7'b0100101 -> (9, False, True, 0)
+    7'b1100101 -> (9, False, True, 1)
+    7'b0100110 -> (25, False, True, 0)
+    7'b1100110 -> (25, False, True, 1)
+    7'b0100111 -> (0, False, True, 1)
+    7'b1101000 -> (15, False, True, 0)
+    7'b0101001 -> (5, False, True, 0)
+    7'b1101001 -> (5, False, True, 1)
+    7'b0101010 -> (21, False, True, 0)
+    7'b1101010 -> (21, False, True, 1)
+    7'b0101011 -> (31, False, True, 1)
+    7'b0101100 -> (13, False, True, 0)
+    7'b1101100 -> (13, False, True, 1)
+    7'b0101101 -> (2, False, True, 1)
+    7'b0101110 -> (29, False, True, 1)
+    7'b1110000 -> (28, True, True, 0)
+    7'b0110001 -> (3, False, True, 0)
+    7'b1110001 -> (3, False, True, 1)
+    7'b0110010 -> (19, False, True, 0)
+    7'b1110010 -> (19, False, True, 1)
+    7'b0110011 -> (24, False, True, 1)
+    7'b0110100 -> (11, False, True, 0)
+    7'b1110100 -> (11, False, True, 1)
+    7'b0110101 -> (4, False, True, 1)
+    7'b0110110 -> (27, False, True, 1)
+    7'b0111000 -> (7, False, True, 0)
+    7'b0111001 -> (8, False, True, 1)
+    7'b0111010 -> (23, False, True, 1)
+    _ -> (0, False, False, rd)
+
+dec4d :: Bit 4 -> Bit 1 -> (Bit 3, Bool, Bool, Bit 1)
+dec4d s rd =
+  case (rd ++ s) of
+    5'b10001 -> (7, False, True, 0)
+    5'b10010 -> (4, False, True, 0)
+    5'b10011 -> (3, False, True, 1)
+    5'b10100 -> (0, False, True, 0)
+    5'b00101 -> (2, False, True, 0)
+    5'b10101 -> (2, False, True, 1)
+    5'b00110 -> (6, False, True, 0)
+    5'b10110 -> (6, False, True, 1)
+    5'b00111 -> (7, True, True, 1)
+    5'b11000 -> (7, True, True, 0)
+    5'b01001 -> (1, False, True, 0)
+    5'b11001 -> (1, False, True, 1)
+    5'b01010 -> (5, False, True, 0)
+    5'b11010 -> (5, False, True, 1)
+    5'b01011 -> (0, False, True, 1)
+    5'b01100 -> (3, False, True, 0)
+    5'b01101 -> (4, False, True, 1)
+    5'b01110 -> (7, False, True, 1)
+    _ -> (0, False, False, rd)
+
+dec4k :: Bit 4 -> Bit 1 -> (Bit 3, Bool, Bit 1)
+dec4k s rd =
+  case (rd ++ s) of
+    5'b10010 -> (4, True, 0)
+    5'b10011 -> (3, True, 1)
+    5'b10100 -> (0, True, 0)
+    5'b00101 -> (5, True, 0)
+    5'b10101 -> (2, True, 1)
+    5'b00110 -> (1, True, 0)
+    5'b10110 -> (6, True, 1)
+    5'b00111 -> (7, True, 1)
+    5'b11000 -> (7, True, 0)
+    5'b01001 -> (6, True, 0)
+    5'b11001 -> (1, True, 1)
+    5'b01010 -> (2, True, 0)
+    5'b11010 -> (5, True, 1)
+    5'b01011 -> (0, True, 1)
+    5'b01100 -> (3, True, 0)
+    5'b01101 -> (4, True, 1)
+    _ -> (0, False, rd)
+
+decode8b10b :: Bit 10 -> Bit 1 -> DecOut
+decode8b10b s rd =
+  let (x, isK28, ok6, rd1) = dec6 s[9:4] rd
+      (yk, okK, nrK)       = dec4k s[3:0] rd1
+      (yd, isA7, okD, nrD) = dec4d s[3:0] rd1
+      kAlt = isA7 && (x == 23 || x == 27 || x == 29 || x == 30)
+      dA7Ok = (rd1 == 0 && (x == 17 || x == 18 || x == 20)) || (rd1 == 1 && (x == 11 || x == 13 || x == 14))
+  in if not ok6 then DecOut { dat = 0; isk = False; err = True; rd = rd }
+     else if isK28 then
+       if okK then DecOut { dat = yk ++ x; isk = True; err = False; rd = nrK }
+       else DecOut { dat = 0; isk = False; err = True; rd = rd }
+     else if not okD then DecOut { dat = 0; isk = False; err = True; rd = rd }
+     else if isA7 && not kAlt && not dA7Ok then DecOut { dat = 0; isk = False; err = True; rd = rd }
+     else if not isA7 && yd == 7 && dA7Ok then DecOut { dat = 0; isk = False; err = True; rd = rd }
+     else DecOut { dat = yd ++ x; isk = kAlt; err = False; rd = nrD }

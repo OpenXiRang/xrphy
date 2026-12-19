@@ -1,0 +1,18 @@
+[tasks]
+prove
+
+[options]
+mode prove
+depth 4
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal -sv serdes_gearbox_props.sv mkGb64to66Dut.v.obs.v mkGb66to64Dut.v.obs.v
+prep -top serdes_gearbox_props
+
+[files]
+serdes_gearbox_props.sv
+mkGb64to66Dut.v.obs.v
+mkGb66to64Dut.v.obs.v

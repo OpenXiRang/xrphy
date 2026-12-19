@@ -1,0 +1,17 @@
+[tasks]
+prove
+
+[options]
+mode prove
+depth 12
+
+[engines]
+abc pdr
+
+[script]
+read -formal -sv serdes_deskew_props.sv mkFormalDeskew.v
+prep -top serdes_deskew_props
+
+[files]
+serdes_deskew_props.sv
+mkFormalDeskew.v

@@ -1,4 +1,3 @@
--- Status: RC/RFC (provisional SerDes PMA/PCS; to be frozen during next full-architecture alignment)
 package SerdesPma(
   BehavPmaIfc(..),
   OversampleCdrIfc(..),

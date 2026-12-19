@@ -1,0 +1,17 @@
+[tasks]
+prove
+
+[options]
+mode prove
+depth 4
+
+[engines]
+smtbmc z3
+
+[script]
+read -formal -sv serdes_scram_props.sv mkFormalScram.v
+prep -top serdes_scram_props
+
+[files]
+serdes_scram_props.sv
+mkFormalScram.v

@@ -1,0 +1,17 @@
+[tasks]
+prove
+
+[options]
+mode prove
+depth 12
+
+[engines]
+smtbmc z3
+
+[script]
+read -formal -sv serdes_skp_props.sv mkFormalSkpElastic.v
+prep -top serdes_skp_props
+
+[files]
+serdes_skp_props.sv
+mkFormalSkpElastic.v
