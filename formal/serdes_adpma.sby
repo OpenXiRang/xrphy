@@ -1,0 +1,17 @@
+[tasks]
+prove
+
+[options]
+mode prove
+depth 12
+
+[engines]
+smtbmc z3
+
+[script]
+read -formal -sv serdes_adpma_props.sv mkFormalAdSerdesPma.v
+prep -top serdes_adpma_props
+
+[files]
+serdes_adpma_props.sv
+mkFormalAdSerdesPma.v

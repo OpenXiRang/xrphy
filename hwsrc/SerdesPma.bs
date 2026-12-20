@@ -4,9 +4,12 @@ package SerdesPma(
   PmaPinBridgeIfc(..),
   mkBehavPmaLane,
   mkOversampleCdr,
-  mkPmaPinBridge
+  AdSerdesPmaIfc(..),
+  mkPmaPinBridge,
+  mkAllDigitalSerdesPma
 ) where
 
+import Vector
 import SerdesAbi
 import TechAbi
 
@@ -127,3 +130,144 @@ mkPmaPinBridge = module
         linkUp    = txEnR && rxEnR && rxVal
     extTx   = txBuf
     extRx d = action rxBuf := (if polR then invert d else d)
+
+-- Synthesizable all-digital standard-cell SerDes PMA implementing B11 PhyLinkABI
+-- (TechPhyGroupIfc): ADPLL/DCO lock FSM with P0..P2 power-down, per-lane Alexander
+-- bang-bang oversampled CDR with 2-bit phase interpolator, and 2-tap TX de-emphasis.
+interface AdSerdesPmaIfc lanes sw =
+  phy         :: TechPhyGroupIfc lanes sw
+  txPin       :: Bit lanes {-# always_ready #-}
+  rxSample4x  :: Bit (TMul lanes 4) -> Action {-# always_ready, always_enabled #-}
+  setLoopback :: Bool -> Action {-# always_ready, always_enabled #-}
+  setDeemph   :: Bit 4 -> Action {-# always_ready, always_enabled #-}
+  curRate     :: Bit 3 {-# always_ready #-}
+  curPd       :: Bit 2 {-# always_ready #-}
+  phaseOut    :: Bit (TMul lanes 2) {-# always_ready #-}
+
+mkAllDigitalSerdesPma :: (IsModule m c, Add _a 1 (TMul lanes sw), Add _b 1 lanes, Add _c 1 sw, Add _d 4 (TMul lanes 4), Add _e 4 (TMul lanes sw)) => UInt 8 -> m (AdSerdesPmaIfc lanes sw)
+mkAllDigitalSerdesPma lockCycles = module
+  txEnR     :: Reg Bool                    <- mkReg False
+  rxEnR     :: Reg Bool                    <- mkReg False
+  rateR     :: Reg (Bit 3)                 <- mkReg 0
+  pdR       :: Reg (Bit 2)                 <- mkReg 2'b11
+  lbR       :: Reg Bool                    <- mkReg True
+  deemphR   :: Reg (Bit 4)                 <- mkReg 0
+  pllCnt    :: Reg (UInt 8)                <- mkReg 0
+  txSymR    :: Reg (Bit (TMul lanes sw))   <- mkReg 0
+  prevTxR   :: Reg (Bit (TMul lanes sw))   <- mkReg 0
+  rxSymR    :: Reg (Bit (TMul lanes sw))   <- mkReg 0
+  txSerIdx  :: Reg (UInt 8)                <- mkReg 0
+  cdrCnts   :: Vector lanes (Reg (UInt 8)) <- replicateM (mkReg 0)
+  phases    :: Vector lanes (Reg (Bit 2))  <- replicateM (mkReg 1)
+  prevEdges :: Vector lanes (Reg (Bit 4))  <- replicateM (mkReg 0)
+  rxSampW   :: Wire (Bit (TMul lanes 4))   <- mkDWire 0
+  rxSampV   :: Wire Bool                   <- mkDWire False
+  txSymW    :: Wire (Bit (TMul lanes sw))  <- mkDWire 0
+  txSymV    :: Wire Bool                   <- mkDWire False
+  ctrlV     :: Wire Bool                   <- mkDWire False
+  txEnW     :: Wire Bool                   <- mkDWire False
+  rxEnW     :: Wire Bool                   <- mkDWire False
+  rateW     :: Wire (Bit 3)                <- mkDWire 0
+  pdW       :: Wire (Bit 2)                <- mkDWire 2'b11
+  lbV       :: Wire Bool                   <- mkDWire False
+  lbW       :: Wire Bool                   <- mkDWire True
+  deemphV   :: Wire Bool                   <- mkDWire False
+  deemphW   :: Wire (Bit 4)                <- mkDWire 0
+
+  let effTxEn   :: Bool = if ctrlV then txEnW else txEnR
+      effRxEn   :: Bool = if ctrlV then rxEnW else rxEnR
+      effPd     :: Bit 2 = if ctrlV then pdW else pdR
+      activePl  :: Bool = (txEnR || rxEnR) && (pdR /= 2'b11)
+      pllIsLock :: Bool = activePl && (pllCnt >= lockCycles)
+      cdrMask   :: Bit lanes =
+        pack (map (\c -> rxEnR && (pdR == 0) && pllIsLock && (readReg c >= lockCycles)) cdrCnts)
+      phaseVec  :: Bit (TMul lanes 2) = pack (map readReg phases)
+      txDeemph  :: Bit (TMul lanes sw) =
+        if deemphR == 0 then txSymR else (txSymR ^ (prevTxR & (zeroExtend deemphR)))
+      laneTxBit :: Bit lanes =
+        pack (genWith (\i ->
+          let sh :: UInt 8 = fromInteger (i * valueOf sw)
+              w  :: Bit (TMul lanes sw) = txDeemph >> sh
+          in (w >> txSerIdx)[0:0]))
+      updLane :: Integer -> Action
+      updLane i = action
+        let sh4 :: UInt 8   = fromInteger (i * 4)
+            lb4 :: Bit 4    = signExtend (laneTxBit[i:i])
+            s4  :: Bit 4    = if rxSampV then truncate (rxSampW >> sh4) else lb4
+            peR :: Reg (Bit 4)  = prevEdges !! i
+            phR :: Reg (Bit 2)  = phases !! i
+            ccR :: Reg (UInt 8) = cdrCnts !! i
+            pe  :: Bit 4    = readReg peR
+            cc  :: UInt 8   = readReg ccR
+            e0  :: Bool     = s4[0:0] /= pe[3:3]
+            e1  :: Bool     = s4[1:1] /= s4[0:0]
+            e2  :: Bool     = s4[2:2] /= s4[1:1]
+            e3  :: Bool     = s4[3:3] /= s4[2:2]
+        peR := s4
+        if not effRxEn || (effPd /= 0) || not pllIsLock then
+          ccR := 0
+        else action
+          if e0 then phR := 2
+          else if e1 then phR := 3
+          else if e2 then phR := 0
+          else if e3 then phR := 1
+          else noAction
+          if cc < lockCycles then ccR := cc + 1 else noAction
+
+  rules
+    "adpma_step": when True ==> action
+      let effTx :: Bit (TMul lanes sw) = if txSymV then txSymW else txSymR
+      if lbV then lbR := lbW else noAction
+      if deemphV then deemphR := deemphW else noAction
+      if ctrlV then action
+        txEnR := txEnW
+        rxEnR := rxEnW
+        rateR := rateW
+        pdR   := pdW
+      else noAction
+      if txSymV then action
+        prevTxR := txSymR
+        txSymR  := txSymW
+      else noAction
+      if txSerIdx + 1 >= fromInteger (valueOf sw) then txSerIdx := 0 else txSerIdx := txSerIdx + 1
+      if effPd == 2'b11 || not (effTxEn || effRxEn) then
+        pllCnt := 0
+      else if pllCnt < lockCycles then
+        pllCnt := pllCnt + 1
+      else noAction
+      if lbR && effTxEn && effRxEn && (effPd == 0) && pllIsLock then
+        rxSymR := effTx
+      else if not effRxEn || (effPd == 2'b11) then
+        rxSymR := 0
+      else noAction
+      let laneActs :: Vector lanes Action = genWith updLane
+      joinActions laneActs
+
+  interface
+    phy =
+      interface TechPhyGroupIfc
+        laneCtrl te re rt p = action
+          ctrlV := True
+          txEnW := te
+          rxEnW := re
+          rateW := rt
+          pdW   := p
+        txSym sym = action
+          txSymW := sym
+          txSymV := True
+        rxSym   = rxSymR
+        cdrLock = cdrMask
+        pllLock = pllIsLock
+    txPin = laneTxBit
+    rxSample4x s = action
+      rxSampW := s
+      rxSampV := True
+    setLoopback e = action
+      lbV := True
+      lbW := e
+    setDeemph d   = action
+      deemphV := True
+      deemphW := d
+    curRate  = rateR
+    curPd    = pdR
+    phaseOut = phaseVec

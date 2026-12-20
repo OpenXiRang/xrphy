@@ -6,6 +6,7 @@ import SerdesPma::*;
 import SerdesPcs::*;
 import Code8b10b::*;
 import DfiTrain::*;
+import TechAbi::*;
 
 (* synthesize *)
 module mkSerdesPhyTb(Empty);
@@ -19,6 +20,7 @@ module mkSerdesPhyTb(Empty);
   ElasticBufIfc#(10) eb <- mkSkpElasticBuf;
   LaneDeskewIfc#(2, 10) dsk <- mkLaneDeskew;
   DfiTrainIfc dfi <- mkDfiTrainFsm(2, 2);
+  AdSerdesPmaIfc#(2, 10) adpma <- mkAllDigitalSerdesPma(2);
 
   Reg#(Bit#(8)) step <- mkReg(0);
   Reg#(Bit#(58)) scStTx <- mkReg(codecInit(Codec64b66b { tag: 0 }));
@@ -62,6 +64,9 @@ module mkSerdesPhyTb(Empty);
 
     gbUp.enq(64'h11223344_55667788);
     dfi.busReq(True, False);
+    adpma.phy.laneCtrl(True, True, 3'd1, 2'b11);
+    adpma.setLoopback(True);
+    adpma.setDeemph(4'd0);
     step <= 1;
   endrule
 
@@ -74,6 +79,9 @@ module mkSerdesPhyTb(Empty);
     if (d64.dat != 64'h0000_1111_2222_3333 || !d64.isK || d64.err) $finish(1);
     dsk.feed(replicate(10'h0FA), 2'b01);
     eb.enq(10'h0FA, False);
+    if (adpma.phy.pllLock || adpma.phy.cdrLock != 2'b00) $finish(1);
+    adpma.phy.laneCtrl(True, True, 3'd2, 2'b00);
+    adpma.phy.txSym({10'h0FA, 10'h305});
     step <= 2;
   endrule
 
@@ -90,6 +98,9 @@ module mkSerdesPhyTb(Empty);
     dsk.feed(replicate(10'h0FA), 2'b10);
     let b <- prbs.nextTx;
     prbs.checkRx(b);
+    adpma.phy.laneCtrl(True, True, 3'd2, 2'b00);
+    adpma.phy.txSym({10'h0FA, 10'h305});
+    adpma.rxSample4x(8'b0101_1010);
     step <= step + 1;
   endrule
 
@@ -99,7 +110,10 @@ module mkSerdesPhyTb(Empty);
     if (prbs.errCount != 0) $finish(1);
     if (!gbDn.outValid || gbDn.outData != 64'h11223344_55667788) $finish(1);
     if (!dfi.allowRd) $finish(1);
-    $display("PASS SerdesPhyTb (7 codecs + Gearbox + Deskew + BlockLock66 + DfiTrain)");
+    if (!adpma.phy.pllLock || adpma.phy.cdrLock != 2'b11) $finish(1);
+    if (adpma.phy.rxSym != {10'h0FA, 10'h305}) $finish(1);
+    if (adpma.curRate != 3'd2 || adpma.curPd != 2'b00) $finish(1);
+    $display("PASS SerdesPhyTb (7 codecs + Gearbox + Deskew + BlockLock66 + DfiTrain + AdSerdesPma)");
     $finish(0);
   endrule
 endmodule
