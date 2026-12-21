@@ -1,0 +1,104 @@
+package SerdesBert(
+  PrbsPoly(..),
+  prbsNextBit,
+  prbsStepByte,
+  SerdesBertIfc(..),
+  mkSerdesBert
+) where
+
+data PrbsPoly = PrbsP7 | PrbsP15 | PrbsP23 | PrbsP31
+ deriving (Bits, Eq)
+
+-- Single-bit Fibonacci LFSR step (returns next state, output bit)
+prbsNextBit :: PrbsPoly -> Bit 31 -> (Bit 31, Bit 1)
+prbsNextBit poly s =
+  let fb :: Bit 1 = case poly of
+        PrbsP7  -> s[6:6]  ^ s[5:5]
+        PrbsP15 -> s[14:14] ^ s[13:13]
+        PrbsP23 -> s[22:22] ^ s[17:17]
+        PrbsP31 -> s[30:30] ^ s[27:27]
+      ns :: Bit 31 = case poly of
+        PrbsP7  -> 24'b0 ++ s[5:0] ++ fb
+        PrbsP15 -> 16'b0 ++ s[13:0] ++ fb
+        PrbsP23 -> 8'b0 ++ s[21:0] ++ fb
+        PrbsP31 -> s[29:0] ++ fb
+  in (ns, fb)
+
+prbsStepByte :: PrbsPoly -> Bit 31 -> (Bit 31, Bit 8)
+prbsStepByte poly st =
+  let (s1, b0) = prbsNextBit poly st
+      (s2, b1) = prbsNextBit poly s1
+      (s3, b2) = prbsNextBit poly s2
+      (s4, b3) = prbsNextBit poly s3
+      (s5, b4) = prbsNextBit poly s4
+      (s6, b5) = prbsNextBit poly s5
+      (s7, b6) = prbsNextBit poly s6
+      (s8, b7) = prbsNextBit poly s7
+  in (s8, b7 ++ b6 ++ b5 ++ b4 ++ b3 ++ b2 ++ b1 ++ b0)
+
+interface SerdesBertIfc =
+  configure :: PrbsPoly -> Bool -> Action {-# always_ready, always_enabled #-}
+  txByte    :: Bit 8 {-# always_ready #-}
+  advanceTx :: Action {-# always_ready, always_enabled #-}
+  checkRx   :: Bit 8 -> Action {-# always_ready, always_enabled #-}
+  clear     :: Action {-# always_ready, always_enabled #-}
+  locked    :: Bool {-# always_ready #-}
+  errCount  :: UInt 32 {-# always_ready #-}
+  rxBytes   :: UInt 32 {-# always_ready #-}
+
+mkSerdesBert :: (IsModule m c) => m SerdesBertIfc
+mkSerdesBert = module
+  polyR   :: Reg PrbsPoly <- mkReg PrbsP31
+  txEnR   :: Reg Bool     <- mkReg False
+  txSt    :: Reg (Bit 31) <- mkReg 31'h5A5A_5A5A
+  rxSt    :: Reg (Bit 31) <- mkReg 31'h5A5A_5A5A
+  lockCnt :: Reg (UInt 8) <- mkReg 0
+  errR    :: Reg (UInt 32) <- mkReg 0
+  cntR    :: Reg (UInt 32) <- mkReg 0
+
+  let (txNxt, txOut) = prbsStepByte polyR txSt
+      (rxNxt, rxExp) = prbsStepByte polyR rxSt
+
+      bitU :: Bit 1 -> UInt 32
+      bitU x = zeroExtend (unpack x)
+
+      popErr :: Bit 8 -> UInt 32
+      popErr m =
+        bitU m[0:0] + bitU m[1:1] + bitU m[2:2] + bitU m[3:3] +
+        bitU m[4:4] + bitU m[5:5] + bitU m[6:6] + bitU m[7:7]
+
+  interface
+    configure p en = action
+      if p /= polyR then action
+        polyR   := p
+        txSt    := 31'h5A5A_5A5A
+        rxSt    := 31'h5A5A_5A5A
+        lockCnt := 0
+      else noAction
+      txEnR := en
+    txByte = txOut
+    advanceTx = action
+      if txEnR then txSt := txNxt else noAction
+    checkRx b = action
+      let diff :: Bit 8 = b ^ rxExp
+          eCnt :: UInt 32 = popErr diff
+      cntR := cntR + 1
+      if lockCnt < 4 then action
+        if diff == 0 then action
+          lockCnt := lockCnt + 1
+          rxSt    := rxNxt
+        else action
+          lockCnt := 0
+          rxSt    := rxNxt
+      else action
+        rxSt := rxNxt
+        errR := errR + eCnt
+    clear = action
+      txSt    := 31'h5A5A_5A5A
+      rxSt    := 31'h5A5A_5A5A
+      lockCnt := 0
+      errR    := 0
+      cntR    := 0
+    locked   = lockCnt >= 4
+    errCount = errR
+    rxBytes  = cntR

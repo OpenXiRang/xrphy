@@ -1,0 +1,46 @@
+package SerdesPam4(
+  Pam4Sym,
+  pam4GrayEnc,
+  pam4GrayDec,
+  pam4ToLevel,
+  pam4HardSlice,
+  pam4SoftMargin
+) where
+
+-- Signed PAM4 symbol level in [-3, -1, +1, +3] encoded as 4-bit two's complement
+type Pam4Sym = Int 4
+
+-- Gray mapping: 00 -> -3, 01 -> -1, 11 -> +1, 10 -> +3
+pam4ToLevel :: Bit 2 -> Pam4Sym
+pam4ToLevel 2'b00 = 0 - 3
+pam4ToLevel 2'b01 = 0 - 1
+pam4ToLevel 2'b11 = 1
+pam4ToLevel _     = 3
+
+pam4GrayEnc :: Bit 2 -> Pam4Sym
+pam4GrayEnc = pam4ToLevel
+
+-- Inverse Gray hard slicer using decision thresholds at -2, 0, +2 (scaled by 256 -> -512, 0, +512)
+pam4HardSlice :: Int 16 -> Bit 2
+pam4HardSlice x =
+  if x < (0 - 512) then 2'b00
+  else if x < 0 then 2'b01
+  else if x < 512 then 2'b11
+  else 2'b10
+
+pam4GrayDec :: Pam4Sym -> Bit 2
+pam4GrayDec s =
+  if s <= (0 - 2) then 2'b00
+  else if s < 0 then 2'b01
+  else if s < 2 then 2'b11
+  else 2'b10
+
+-- Distance magnitude from nearest PAM4 decision threshold (eye vertical margin proxy)
+pam4SoftMargin :: Int 16 -> UInt 16
+pam4SoftMargin x =
+  let d0 :: Int 16 = if x >= (0 - 512) then x + 512 else (0 - 512) - x
+      d1 :: Int 16 = if x >= 0 then x else 0 - x
+      d2 :: Int 16 = if x >= 512 then x - 512 else 512 - x
+      m01 :: Int 16 = if d0 < d1 then d0 else d1
+      m   :: Int 16 = if m01 < d2 then m01 else d2
+  in unpack (pack m)

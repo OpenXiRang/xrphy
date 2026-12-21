@@ -1,0 +1,17 @@
+[tasks]
+prove
+
+[options]
+mode prove
+depth 4
+
+[engines]
+smtbmc z3
+
+[script]
+read -formal -sv serdes_eq_bert_props.sv mkFormalSerdesDsp.v
+prep -top serdes_eq_bert_props
+
+[files]
+serdes_eq_bert_props.sv
+mkFormalSerdesDsp.v

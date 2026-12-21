@@ -1,0 +1,50 @@
+package SerdesEyeMon(
+  SerdesEyeMonIfc(..),
+  mkSerdesEyeMon
+) where
+
+-- 2D digital eye-margin scan monitor: tracks pass/fail hits across 16 phase x 16 threshold bins
+interface SerdesEyeMonIfc =
+  resetScan :: Action {-# always_ready, always_enabled #-}
+  record    :: UInt 4 -> UInt 4 -> Bool -> Action {-# always_ready, always_enabled #-}
+  openCount :: UInt 16 {-# always_ready #-}
+  hitCount  :: UInt 16 {-# always_ready #-}
+  bestPhase :: UInt 4 {-# always_ready #-}
+  bestVth   :: UInt 4 {-# always_ready #-}
+
+mkSerdesEyeMon :: (IsModule m c) => m SerdesEyeMonIfc
+mkSerdesEyeMon = module
+  openR   :: Reg (UInt 16) <- mkReg 0
+  hitR    :: Reg (UInt 16) <- mkReg 0
+  bestPhR :: Reg (UInt 4)  <- mkReg 8
+  bestVtR :: Reg (UInt 4)  <- mkReg 8
+  bestScR :: Reg (UInt 8)  <- mkReg 0
+
+  let scoreBin :: UInt 4 -> UInt 4 -> UInt 8
+      scoreBin ph vt =
+        let dp :: UInt 4 = if ph >= 8 then ph - 8 else 8 - ph
+            dv :: UInt 4 = if vt >= 8 then vt - 8 else 8 - vt
+        in (zeroExtend (15 - dp)) + (zeroExtend (15 - dv))
+
+  interface
+    resetScan = action
+      openR   := 0
+      hitR    := 0
+      bestPhR := 8
+      bestVtR := 8
+      bestScR := 0
+    record ph vt err = action
+      hitR := hitR + 1
+      if not err then action
+        openR := openR + 1
+        let sc :: UInt 8 = scoreBin ph vt
+        if sc >= bestScR then action
+          bestScR := sc
+          bestPhR := ph
+          bestVtR := vt
+        else noAction
+      else noAction
+    openCount = openR
+    hitCount  = hitR
+    bestPhase = bestPhR
+    bestVth   = bestVtR

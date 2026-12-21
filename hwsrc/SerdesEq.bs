@@ -1,0 +1,70 @@
+package SerdesEq(
+  FfeTaps(..),
+  DfeTaps(..),
+  ffeApply3,
+  dfeApply3,
+  SerdesEqIfc(..),
+  mkSerdesEq
+) where
+
+-- Fixed-point Q8.8 coefficients (256 == 1.0)
+struct FfeTaps =
+  pre  :: Int 16
+  main :: Int 16
+  post :: Int 16
+ deriving (Bits, Eq)
+
+struct DfeTaps =
+  h1 :: Int 16
+  h2 :: Int 16
+  h3 :: Int 16
+ deriving (Bits, Eq)
+
+mulQ8 :: Int 16 -> Int 16 -> Int 16
+mulQ8 a b =
+  let pa :: Int 32 = signExtend a
+      pb :: Int 32 = signExtend b
+      prod :: Int 32 = pa * pb
+      scaled :: Int 32 = prod >> 8
+  in truncate scaled
+
+-- 3-tap digital FFE pre-emphasis: pre*x[n] + main*x[n-1] + post*x[n-2]
+ffeApply3 :: FfeTaps -> Int 16 -> Int 16 -> Int 16 -> Int 16
+ffeApply3 t x0 x1 x2 =
+  (mulQ8 t.pre x0) + (mulQ8 t.main x1) + (mulQ8 t.post x2)
+
+-- 3-tap digital DFE post-cursor ISI cancellation: y[n] - h1*d[n-1] - h2*d[n-2] - h3*d[n-3]
+dfeApply3 :: DfeTaps -> Int 16 -> Int 16 -> Int 16 -> Int 16 -> Int 16
+dfeApply3 t y d1 d2 d3 =
+  y - (mulQ8 t.h1 d1) - (mulQ8 t.h2 d2) - (mulQ8 t.h3 d3)
+
+interface SerdesEqIfc =
+  setFfe   :: FfeTaps -> Action {-# always_ready, always_enabled #-}
+  setDfe   :: DfeTaps -> Action {-# always_ready, always_enabled #-}
+  stepFfe  :: Int 16 -> Int 16
+  pushFfe  :: Int 16 -> Action {-# always_ready, always_enabled #-}
+  stepDfe  :: Int 16 -> Int 16
+  pushDec  :: Int 16 -> Action {-# always_ready, always_enabled #-}
+
+mkSerdesEq :: (IsModule m c) => m SerdesEqIfc
+mkSerdesEq = module
+  ffeT :: Reg FfeTaps <- mkReg (FfeTaps { pre = 0; main = 256; post = 0 })
+  dfeT :: Reg DfeTaps <- mkReg (DfeTaps { h1 = 0; h2 = 0; h3 = 0 })
+  x1   :: Reg (Int 16) <- mkReg 0
+  x2   :: Reg (Int 16) <- mkReg 0
+  d1   :: Reg (Int 16) <- mkReg 0
+  d2   :: Reg (Int 16) <- mkReg 0
+  d3   :: Reg (Int 16) <- mkReg 0
+
+  interface
+    setFfe t = action ffeT := t
+    setDfe t = action dfeT := t
+    stepFfe x0 = ffeApply3 ffeT x0 x1 x2
+    pushFfe x0 = action
+      x2 := x1
+      x1 := x0
+    stepDfe y = dfeApply3 dfeT y d1 d2 d3
+    pushDec d = action
+      d3 := d2
+      d2 := d1
+      d1 := d
