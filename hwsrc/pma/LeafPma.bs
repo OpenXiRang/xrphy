@@ -1,0 +1,118 @@
+package LeafPma(
+  UniversalLeafPmaIfc(..),
+  mkUniversalLeafPma
+) where
+
+import Vector
+import SerdesAbi
+import TechAbi
+
+interface (UniversalLeafPmaIfc :: # -> # -> # -> # -> # -> *) lanes sw pi_bits adc_bits sst_segs =
+  phy       :: TechPhyGroupIfc lanes sw
+  setPiCode :: Bit (TMul lanes pi_bits) -> Action {-# always_ready, always_enabled #-}
+  setVref   :: Bit (TMul lanes 6) -> Action {-# always_ready, always_enabled #-}
+  curRxAdc  :: Bit (TMul lanes adc_bits) {-# always_ready #-}
+  losMask   :: Bit lanes {-# always_ready #-}
+
+-- Dual-seam composite bridge (DIP): injects the 3 fine-grained leaf sockets
+-- (TechPiIfc, TechFrontEndIfc, TechDiffIoIfc) and exposes TechPhyGroupIfc upward.
+mkUniversalLeafPma
+  :: (IsModule m c, Add _a 1 lanes, Add _b 1 sw, Add _c 1 pi_bits, Add _d 1 adc_bits, Add _e 1 sst_segs, Add _f lanes (TMul lanes sw))
+  => TechPiIfc lanes pi_bits
+  -> TechFrontEndIfc lanes adc_bits sst_segs
+  -> TechDiffIoIfc lanes
+  -> UInt 8
+  -> m (UniversalLeafPmaIfc lanes sw pi_bits adc_bits sst_segs)
+mkUniversalLeafPma piLeaf feLeaf diffLeaf lockCycles = module
+  txEnR   :: Reg Bool                       <- mkReg False
+  rxEnR   :: Reg Bool                       <- mkReg False
+  rateR   :: Reg (Bit 3)                    <- mkReg 0
+  pdR     :: Reg (Bit 2)                    <- mkReg 2'b11
+  txSymR  :: Reg (Bit (TMul lanes sw))      <- mkReg 0
+  rxSymR  :: Reg (Bit (TMul lanes sw))      <- mkReg 0
+  piCodeR :: Reg (Bit (TMul lanes pi_bits)) <- mkReg 0
+  vrefR   :: Reg (Bit (TMul lanes 6))       <- mkReg 0
+  lockCnt :: Reg (UInt 8)                   <- mkReg 0
+  serIdx  :: Reg (UInt 8)                   <- mkReg 0
+  ctrlV   :: Wire Bool                      <- mkDWire False
+  txEnW   :: Wire Bool                      <- mkDWire False
+  rxEnW   :: Wire Bool                      <- mkDWire False
+  rateW   :: Wire (Bit 3)                   <- mkDWire 0
+  pdW     :: Wire (Bit 2)                   <- mkDWire 2'b11
+  txSymW  :: Wire (Bit (TMul lanes sw))     <- mkDWire 0
+  txSymV  :: Wire Bool                      <- mkDWire False
+  piW     :: Wire (Bit (TMul lanes pi_bits)) <- mkDWire 0
+  piV     :: Wire Bool                      <- mkDWire False
+  vrefW   :: Wire (Bit (TMul lanes 6))      <- mkDWire 0
+  vrefV   :: Wire Bool                      <- mkDWire False
+
+  let piLock :: Bool = piLeaf.piLocked
+      rxAdc  :: Bit (TMul lanes adc_bits) = feLeaf.rxSample
+      los    :: Bit lanes = diffLeaf.losDetect
+      active :: Bool = (txEnR || rxEnR) && (pdR /= 2'b11)
+      pllOk  :: Bool = active && piLock && (lockCnt >= lockCycles)
+      cdrOkMask :: Bit lanes =
+        pack (genWith (\i -> rxEnR && (pdR == 0) && pllOk && ((los >> i)[0:0] == 0)))
+      laneSst :: Integer -> Bit sst_segs
+      laneSst l =
+        let sh :: UInt 8 = fromInteger (l * valueOf sw)
+            b  :: Bit 1  = ((txSymR >> sh) >> serIdx)[0:0]
+        in if b == 1 then invert 0 else 0
+      sstVec :: Vector lanes (Bit sst_segs) = genWith laneSst
+      sstMask :: Bit (TMul lanes sst_segs) = pack sstVec
+      rxBitsPacked :: Bit lanes =
+        pack (genWith (\l ->
+          let sh  :: UInt 8 = fromInteger (l * valueOf adc_bits)
+              msb :: UInt 8 = fromInteger (valueOf adc_bits - 1)
+          in ((rxAdc >> sh) >> msb)[0:0]))
+
+  rules
+    "leaf_pma_step": when True ==> action
+      piLeaf.setPhaseCode piCodeR active
+      feLeaf.driveTxSst sstMask (not txEnR || pdR /= 0)
+      feLeaf.setVrefOffset vrefR
+      diffLeaf.ioCtrl txEnR True active
+      if ctrlV then action
+        txEnR := txEnW
+        rxEnR := rxEnW
+        rateR := rateW
+        pdR   := pdW
+      else noAction
+      if txSymV then txSymR := txSymW else noAction
+      if piV then piCodeR := piW else noAction
+      if vrefV then vrefR := vrefW else noAction
+      if serIdx + 1 >= fromInteger (valueOf sw) then serIdx := 0 else serIdx := serIdx + 1
+      if not active || not piLock then
+        lockCnt := 0
+      else if lockCnt < lockCycles then
+        lockCnt := lockCnt + 1
+      else noAction
+      if rxEnR && (pdR == 0) then
+        rxSymR := (rxSymR << 1) | zeroExtend rxBitsPacked
+      else if pdR == 2'b11 then
+        rxSymR := 0
+      else noAction
+
+  interface
+    phy =
+      interface TechPhyGroupIfc
+        laneCtrl te re rt p = action
+          ctrlV := True
+          txEnW := te
+          rxEnW := re
+          rateW := rt
+          pdW   := p
+        txSym s = action
+          txSymW := s
+          txSymV := True
+        rxSym   = rxSymR
+        cdrLock = cdrOkMask
+        pllLock = pllOk
+    setPiCode c = action
+      piW := c
+      piV := True
+    setVref v = action
+      vrefW := v
+      vrefV := True
+    curRxAdc = rxAdc
+    losMask  = los

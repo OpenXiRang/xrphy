@@ -6,6 +6,12 @@ layer: L2
 lang:
 - bh
 - bsv
+hwsrc:
+- hwsrc
+- hwsrc/pcs
+- hwsrc/link
+- hwsrc/pma
+- hwsrc/dsp
 deps:
   xrabi: ^0.1
 identity:

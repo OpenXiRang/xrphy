@@ -144,7 +144,7 @@ interface AdSerdesPmaIfc lanes sw =
   curPd       :: Bit 2 {-# always_ready #-}
   phaseOut    :: Bit (TMul lanes 2) {-# always_ready #-}
 
-mkAllDigitalSerdesPma :: (IsModule m c, Add _a 1 (TMul lanes sw), Add _b 1 lanes, Add _c 1 sw, Add _d 4 (TMul lanes 4), Add _e 4 (TMul lanes sw)) => UInt 8 -> m (AdSerdesPmaIfc lanes sw)
+mkAllDigitalSerdesPma :: (IsModule m c, Add _a 1 (TMul lanes sw), Add _b 1 lanes, Add _c 1 sw, Add _d 4 (TMul lanes 4), Add _e 4 (TMul lanes sw), Add _f lanes (TMul lanes sw)) => UInt 8 -> m (AdSerdesPmaIfc lanes sw)
 mkAllDigitalSerdesPma lockCycles = module
   txEnR     :: Reg Bool                    <- mkReg False
   rxEnR     :: Reg Bool                    <- mkReg False
@@ -182,8 +182,23 @@ mkAllDigitalSerdesPma lockCycles = module
       cdrMask   :: Bit lanes =
         pack (map (\c -> rxEnR && (pdR == 0) && pllIsLock && (readReg c >= lockCycles)) cdrCnts)
       phaseVec  :: Bit (TMul lanes 2) = pack (map readReg phases)
+      -- 2-tap FIR pre-emphasis polarity shaping: marks transitions relative to prevTxR
+      transMask :: Bit (TMul lanes sw) = txSymR ^ prevTxR
       txDeemph  :: Bit (TMul lanes sw) =
-        if deemphR == 0 then txSymR else (txSymR ^ (prevTxR & (zeroExtend deemphR)))
+        if deemphR == 0 then txSymR
+        else (txSymR & transMask) | (prevTxR & (invert transMask) & (if deemphR[3:3] == 1 then invert 0 else txSymR))
+      pickBit4 :: Bit 4 -> Bit 2 -> Bit 1
+      pickBit4 s ph = case ph of
+        0 -> s[0:0]
+        1 -> s[1:1]
+        2 -> s[2:2]
+        3 -> s[3:3]
+      pickedLaneBits :: Bit lanes =
+        pack (genWith (\i ->
+          let sh4 :: UInt 8 = fromInteger (i * 4)
+              s4  :: Bit 4  = truncate (rxSampW >> sh4)
+              ph  :: Bit 2  = readReg (phases !! i)
+          in pickBit4 s4 ph))
       laneTxBit :: Bit lanes =
         pack (genWith (\i ->
           let sh :: UInt 8 = fromInteger (i * valueOf sw)
@@ -237,6 +252,8 @@ mkAllDigitalSerdesPma lockCycles = module
       else noAction
       if lbR && effTxEn && effRxEn && (effPd == 0) && pllIsLock then
         rxSymR := effTx
+      else if not lbR && effRxEn && (effPd == 0) && pllIsLock && rxSampV then
+        rxSymR := (rxSymR << 1) | zeroExtend pickedLaneBits
       else if not effRxEn || (effPd == 2'b11) then
         rxSymR := 0
       else noAction

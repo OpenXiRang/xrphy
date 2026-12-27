@@ -1,0 +1,14 @@
+[options]
+mode prove
+
+[engines]
+abc pdr
+
+[script]
+read -formal mkSourceSyncDdrFormalTop.v
+read -formal -sv source_sync_ddr_props.sv
+prep -top source_sync_ddr_props
+
+[files]
+build/mkSourceSyncDdrFormalTop.v
+source_sync_ddr_props.sv

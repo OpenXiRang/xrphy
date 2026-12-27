@@ -1,0 +1,170 @@
+package LinkTrain(
+  LinkTrainState(..),
+  LinkTrainCtrlIfc(..),
+  mkLinkTrainFsm
+) where
+
+import SerdesAbi
+
+data LinkTrainState = LtReset | LtPresetInit | LtCoeffStep | LtPolarity | LtLaneRev | LtLocked | LtTimeout
+  deriving (Bits, Eq, FShow)
+
+interface (LinkTrainCtrlIfc :: # -> *) lanes =
+  start        :: Bool -> Action {-# always_ready, always_enabled #-}
+  remoteSts    :: LinkTrainSts -> Action {-# always_ready, always_enabled #-}
+  fomMetric    :: Bit 8 -> Action {-# always_ready, always_enabled #-}
+  rxPolErr     :: Bool -> Action {-# always_ready, always_enabled #-}
+  laneRevDet   :: Bool -> Action {-# always_ready, always_enabled #-}
+  powerDownReq :: PowerDownMode -> Action {-# always_ready, always_enabled #-}
+  cmd          :: LinkTrainCmd {-# always_ready #-}
+  state        :: LinkTrainState {-# always_ready #-}
+  rxPolInv     :: Bool {-# always_ready #-}
+  laneReversed :: Bool {-# always_ready #-}
+  powerDownCur :: PowerDownMode {-# always_ready #-}
+  tapPre       :: UInt 5 {-# always_ready #-}
+  tapMain      :: UInt 6 {-# always_ready #-}
+  tapPost      :: UInt 5 {-# always_ready #-}
+  trained      :: Bool {-# always_ready #-}
+  timedOut     :: Bool {-# always_ready #-}
+
+-- Closed-loop IEEE 802.3 Clause 72/136 TX EQ trainer with auto polarity/lane reversal
+-- and deterministic P0..P2 power-down handshake.
+mkLinkTrainFsm :: (IsModule m c) => UInt 12 -> m (LinkTrainCtrlIfc lanes)
+mkLinkTrainFsm maxCycles = module
+  stR      :: Reg LinkTrainState <- mkReg LtReset
+  pdR      :: Reg PowerDownMode  <- mkReg P0
+  preR     :: Reg (UInt 5)       <- mkReg 4
+  mainR    :: Reg (UInt 6)       <- mkReg 24
+  postR    :: Reg (UInt 5)       <- mkReg 4
+  bestFom  :: Reg (Bit 8)        <- mkReg 0
+  tapIdx   :: Reg (Bit 2)        <- mkReg 0
+  dirUp    :: Reg Bool           <- mkReg True
+  polInvR  :: Reg Bool           <- mkReg False
+  revR     :: Reg Bool           <- mkReg False
+  cycleR   :: Reg (UInt 12)      <- mkReg 0
+  stepCnt  :: Reg (UInt 6)       <- mkReg 0
+  opR      :: Reg LinkTrainOp    <- mkReg LtHold
+  presetR  :: Reg (Bit 4)        <- mkReg 4'd0
+  rxRdyR   :: Reg Bool           <- mkReg False
+
+  startW   :: Wire Bool          <- mkDWire False
+  stsW     :: Wire LinkTrainSts  <- mkDWire (LinkTrainSts { ack = LtNotUpdated; tapSel = 0; trained = False; rxReady = False })
+  fomW     :: Wire (Bit 8)       <- mkDWire 0
+  polErrW  :: Wire Bool          <- mkDWire False
+  revW     :: Wire Bool          <- mkDWire False
+  pdReqW   :: Wire PowerDownMode <- mkDWire P0
+
+  let preMin  :: UInt 5 = 0
+      preMax  :: UInt 5 = 12
+      mainMin :: UInt 6 = 12
+      mainMax :: UInt 6 = 40
+      postMin :: UInt 5 = 0
+      postMax :: UInt 5 = 16
+      isLocked :: Bool  = stR == LtLocked
+
+  rules
+    "lt_fsm_step": when True ==> action
+      pdR := pdReqW
+      if not startW then action
+        stR     := LtReset
+        opR     := LtHold
+        rxRdyR  := False
+        cycleR  := 0
+        stepCnt := 0
+      else if pdReqW /= P0 then action
+        opR    := LtHold
+        rxRdyR := False
+      else action
+        if stR /= LtLocked && stR /= LtTimeout then
+          cycleR := cycleR + 1
+        else noAction
+        case stR of
+          LtReset -> action
+            preR    := 4
+            mainR   := 24
+            postR   := 4
+            bestFom := fomW
+            tapIdx  := 0
+            dirUp   := True
+            polInvR := False
+            revR    := False
+            opR     := LtPreset
+            presetR := 4'd1
+            rxRdyR  := False
+            stR     := LtPresetInit
+          LtPresetInit -> action
+            opR    := LtHold
+            if stsW.ack == LtUpdated || stsW.ack == LtAtMax || stsW.ack == LtAtMin then action
+              stepCnt := 0
+              stR     := LtPolarity
+            else if cycleR >= maxCycles then
+              stR := LtTimeout
+            else noAction
+          LtPolarity -> action
+            if polErrW then polInvR := True else noAction
+            stR := LtLaneRev
+          LtLaneRev -> action
+            if revW then revR := True else noAction
+            stR := LtCoeffStep
+          LtCoeffStep -> action
+            if cycleR >= maxCycles then action
+              opR := LtHold
+              stR := LtTimeout
+            else if stsW.trained && fomW >= bestFom then action
+              opR    := LtHold
+              rxRdyR := True
+              stR    := LtLocked
+            else if stepCnt >= 6'd24 then action
+              opR    := LtHold
+              rxRdyR := True
+              stR    := LtLocked
+            else action
+              stepCnt := stepCnt + 1
+              if fomW > bestFom then bestFom := fomW else noAction
+              if stsW.ack == LtAtMax then dirUp := False
+              else if stsW.ack == LtAtMin then dirUp := True
+              else if fomW < bestFom then dirUp := not dirUp
+              else noAction
+              let goUp :: Bool = dirUp && stsW.ack /= LtAtMax
+              opR := if goUp then LtInc else LtDec
+              case tapIdx of
+                0 -> action
+                  if goUp && preR < preMax then preR := preR + 1
+                  else if not goUp && preR > preMin then preR := preR - 1
+                  else noAction
+                  tapIdx := 1
+                1 -> action
+                  if goUp && mainR < mainMax then mainR := mainR + 1
+                  else if not goUp && mainR > mainMin then mainR := mainR - 1
+                  else noAction
+                  tapIdx := 2
+                _ -> action
+                  if goUp && postR < postMax then postR := postR + 1
+                  else if not goUp && postR > postMin then postR := postR - 1
+                  else noAction
+                  tapIdx := 0
+          LtLocked -> action
+            opR    := LtHold
+            rxRdyR := True
+            if polErrW then polInvR := True else noAction
+          LtTimeout -> action
+            opR    := LtHold
+            rxRdyR := False
+
+  interface
+    start s        = action startW := s
+    remoteSts s    = action stsW := s
+    fomMetric f    = action fomW := f
+    rxPolErr p     = action polErrW := p
+    laneRevDet r   = action revW := r
+    powerDownReq p = action pdReqW := p
+    cmd            = LinkTrainCmd { tapSel = tapIdx; op = opR; preset = presetR; rxReady = rxRdyR }
+    state          = stR
+    rxPolInv       = polInvR
+    laneReversed   = revR
+    powerDownCur   = pdR
+    tapPre         = preR
+    tapMain        = mainR
+    tapPost        = postR
+    trained        = isLocked
+    timedOut       = stR == LtTimeout

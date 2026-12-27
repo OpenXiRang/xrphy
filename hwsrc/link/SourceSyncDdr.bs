@@ -1,0 +1,76 @@
+package SourceSyncDdr(
+  SourceSyncDdrPhyIfc(..),
+  mkSourceSyncDdrPhy
+) where
+
+import SerdesAbi
+
+interface SourceSyncDdrPhyIfc lanes dw =
+  link        :: SourceSyncDdrIfc lanes dw
+  ddrTxRise   :: Bit (TDiv dw 2) {-# always_ready #-}
+  ddrTxFall   :: Bit (TDiv dw 2) {-# always_ready #-}
+  ddrRxEdge   :: Bit (TDiv dw 2) -> Bit (TDiv dw 2) -> Bool -> Action {-# always_ready, always_enabled #-}
+  creditsFree :: UInt 8 {-# always_ready #-}
+  activeLanes :: Bit lanes {-# always_ready #-}
+
+-- All-digital source-synchronous DDR multi-channel chip-to-chip PHY with
+-- bounded credit flow control and safe non-zero lane_mask guard.
+mkSourceSyncDdrPhy :: (IsModule m c, Add (TDiv dw 2) (TDiv dw 2) dw, Add _a 1 (TDiv dw 2), Add _b 1 lanes) => UInt 8 -> m (SourceSyncDdrPhyIfc lanes dw)
+mkSourceSyncDdrPhy maxCredits = module
+  let halfW :: Integer = valueOf (TDiv dw 2)
+      fullW :: Integer = valueOf dw
+  creditsR :: Reg (UInt 8)             <- mkReg maxCredits
+  maskR    :: Reg (Bit lanes)          <- mkReg (invert 0)
+  txRiseR  :: Reg (Bit (TDiv dw 2))    <- mkReg 0
+  txFallR  :: Reg (Bit (TDiv dw 2))    <- mkReg 0
+  txFlitW  :: Wire (Bit dw)            <- mkDWire 0
+  txValW   :: Wire Bool                <- mkDWire False
+  credRetW :: Wire Bool                <- mkDWire False
+  maskW    :: Wire (Bit lanes)         <- mkDWire (invert 0)
+  rxRiseW  :: Wire (Bit (TDiv dw 2))   <- mkDWire 0
+  rxFallW  :: Wire (Bit (TDiv dw 2))   <- mkDWire 0
+  rxValW   :: Wire Bool                <- mkDWire False
+  rxFlitR  :: Reg (Bit dw)             <- mkReg 0
+  rxOutV   :: Reg Bool                 <- mkReg False
+
+  let safeMask :: Bit lanes = if maskW == 0 then 1 else maskW
+      canSend  :: Bool      = (creditsR > 0) && (safeMask /= 0)
+      doSend   :: Bool      = txValW && canSend
+      doRet    :: Bool      = credRetW && (creditsR < maxCredits)
+
+  rules
+    "ssd_step": when True ==> action
+      maskR := safeMask
+      if doSend && not doRet then
+        creditsR := creditsR - 1
+      else if doRet && not doSend then
+        creditsR := creditsR + 1
+      else noAction
+      if doSend then action
+        txRiseR := txFlitW[halfW - 1 : 0]
+        txFallR := txFlitW[fullW - 1 : halfW]
+      else noAction
+      if rxValW then action
+        rxFlitR := rxFallW ++ rxRiseW
+        rxOutV  := True
+      else action
+        rxOutV  := False
+
+  interface
+    link =
+      interface SourceSyncDdrIfc
+        tx_flit d    = action txFlitW := d
+        tx_valid v   = action txValW := v
+        tx_ready     = canSend
+        rx_flit      = rxFlitR
+        rx_valid     = rxOutV
+        credit_ret c = action credRetW := c
+        lane_mask m  = action maskW := m
+    ddrTxRise   = txRiseR
+    ddrTxFall   = txFallR
+    ddrRxEdge r f v = action
+      rxRiseW := r
+      rxFallW := f
+      rxValW  := v
+    creditsFree = creditsR
+    activeLanes = maskR
