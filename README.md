@@ -18,6 +18,7 @@
 
 - **Clock, Reset, Pad & SRAM (`ClkRst`, `PadRing`, `SramWrap`)**: `mkBitSync`, `mkTechCg`, `mkRstSync`, `mkClkMux`, `mkDebouncer`, `mkEdgeSync`, `mkPadDriver`, `mkTechSramRegTarget`.
 - **Serial PHY (`SerdesPcs`, `Code8b10b`, `SerdesPma`, `SerdesPam4`, `SerdesEq`, `SerdesBert`, `SerdesEyeMon`)**: 7 stateful `LineCodec` instances (Raw, full Widmer-Franaszek `8b/10b`, TMDS, `64b/66b`, `128b/130b`, BMC, Data-Strobe), `mkGearbox`, `mkSkpElasticBuf`, `mkLaneDeskew`, PAM4 Gray mapper, CTLE+DFE equalizer, PRBS BERT, eye monitor, and all-digital oversampling PMA.
+- **RF Baseband DSP (`hwsrc/rf/{DdcDuc,IqCalib}`)**: `mkRfDdc`, `mkRfDuc`, `ncoCos`, `ncoSin`, `sat12`, and `mkIqCalib` (leaky-integrator DCOC + Q1.10 IQ gain/phase mismatch compensator).
 - **Parallel Memory & RMII (`DfiTrain`, `RmiiRx`, `RmiiTx`)**: DFI 4.0/5.0 phase adapter and gate/eye training FSM plus RMII MAC PHY primitives.
 - **Synthesizable AMS Loops (`AdpllCtrl`, `DldoLoop`, `TdcCalib`, `TrngHealth90B`)**: PDK-agnostic digital feedback loops bound to `xrabi::TechAbi` analog leaf sockets.
 - **DFT (`Mbist`, `Bscan`)**: transparent 10N March C- `mkSramMbist` decorator and IEEE 1149.1 `mkBoundaryScanRing`.
