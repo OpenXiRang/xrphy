@@ -1,0 +1,14 @@
+[options]
+mode prove
+
+[engines]
+abc pdr
+
+[script]
+read -formal mkIqCalibFormalTop.v
+read -formal -sv iq_calib_props.sv
+prep -top iq_calib_props
+
+[files]
+build/mkIqCalibFormalTop.v
+iq_calib_props.sv

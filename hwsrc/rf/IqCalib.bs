@@ -1,0 +1,59 @@
+package IqCalib(
+  IqCalibIfc(..),
+  mkIqCalib
+) where
+
+import RfAbi
+import DdcDuc
+
+interface IqCalibIfc =
+  cfg   :: Int 12 -> Int 12 -> Action {-# always_ready, always_enabled #-}
+  step  :: Bool -> Bool -> Iq12 -> Action {-# always_ready, always_enabled #-}
+  outValid :: Bool {-# always_ready #-}
+  outSample :: Iq12 {-# always_ready #-}
+  dcEstI :: Int 12 {-# always_ready #-}
+  dcEstQ :: Int 12 {-# always_ready #-}
+
+-- First-order leaky-integrator DC Offset Cancellation (DCOC) + Q1.10 IQ gain/phase mismatch compensator.
+-- gainErrQ10: nominal 1024 (1.0x); phaseErrQ10: nominal 0 (zero cross-coupling).
+mkIqCalib :: (IsModule m c) => m IqCalibIfc
+mkIqCalib =
+  module
+    gainR  :: Reg (Int 12) <- mkReg 1024
+    phaseR :: Reg (Int 12) <- mkReg 0
+    dcAccI :: Reg (Int 20) <- mkReg 0
+    dcAccQ :: Reg (Int 20) <- mkReg 0
+    outI   :: Reg (Int 12) <- mkReg 0
+    outQ   :: Reg (Int 12) <- mkReg 0
+    vldR   :: Reg Bool     <- mkReg False
+
+    interface
+      cfg g p = action
+        gainR  := g
+        phaseR := p
+      step en dcocEn s = action
+        if en then action
+          let dI :: Int 12 = if dcocEn then truncate (dcAccI >> 8) else 0
+              dQ :: Int 12 = if dcocEn then truncate (dcAccQ >> 8) else 0
+              cI :: Int 16 = signExtend s.i - signExtend dI
+              cQ :: Int 16 = signExtend s.q - signExtend dQ
+              nI :: Int 20 = dcAccI + signExtend cI
+              nQ :: Int 20 = dcAccQ + signExtend cQ
+              g26 :: Int 26 = signExtend gainR
+              p26 :: Int 26 = signExtend phaseR
+              qi26 :: Int 26 = signExtend cQ
+              ii26 :: Int 26 = signExtend cI
+              corrQ :: Int 26 = ((qi26 * g26) + (ii26 * p26)) >> 10
+          if dcocEn then action
+            dcAccI := nI
+            dcAccQ := nQ
+          else noAction
+          outI := sat12 cI
+          outQ := sat12 (truncate corrQ)
+          vldR := True
+        else
+          vldR := False
+      outValid = vldR
+      outSample = IqSample { i = outI; q = outQ }
+      dcEstI = truncate (dcAccI >> 8)
+      dcEstQ = truncate (dcAccQ >> 8)

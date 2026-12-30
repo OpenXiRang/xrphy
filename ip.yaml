@@ -12,6 +12,7 @@ hwsrc:
 - hwsrc/link
 - hwsrc/pma
 - hwsrc/dsp
+- hwsrc/rf
 deps:
   xrabi: ^0.1
 identity:

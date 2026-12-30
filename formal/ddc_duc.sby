@@ -1,0 +1,14 @@
+[options]
+mode prove
+
+[engines]
+abc pdr
+
+[script]
+read -formal mkDdcDucFormalTop.v
+read -formal -sv ddc_duc_props.sv
+prep -top ddc_duc_props
+
+[files]
+build/mkDdcDucFormalTop.v
+ddc_duc_props.sv

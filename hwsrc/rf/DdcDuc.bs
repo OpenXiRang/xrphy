@@ -1,0 +1,127 @@
+package DdcDuc(
+  Iq12,
+  sat12,
+  ncoCos,
+  ncoSin,
+  RfDdcIfc(..),
+  RfDucIfc(..),
+  mkRfDdc,
+  mkRfDuc
+) where
+
+import RfAbi
+
+type Iq12 = IqSample 12
+
+sat12 :: Int 16 -> Int 12
+sat12 x =
+  if x > 2047 then 2047
+  else if x < (negate 2048) then minBound
+  else truncate x
+
+-- 16-entry quarter-wave symmetric Q1.10 cosine LUT (amplitude 1024).
+ncoCos :: Bit 4 -> Int 12
+ncoCos ph =
+  case ph of
+    0  ->  1024
+    1  ->   946
+    2  ->   724
+    3  ->   392
+    4  ->     0
+    5  ->  (negate 392)
+    6  ->  (negate 724)
+    7  ->  (negate 946)
+    8  -> (negate 1024)
+    9  ->  (negate 946)
+    10 ->  (negate 724)
+    11 ->  (negate 392)
+    12 ->     0
+    13 ->   392
+    14 ->   724
+    _  ->   946
+
+ncoSin :: Bit 4 -> Int 12
+ncoSin ph = ncoCos (ph - 4)
+
+-- Complex mixer: (i + jq) * (c + js) >> 10, saturated to signed 12-bit.
+mixSample :: Iq12 -> Bit 4 -> Bool -> Iq12
+mixSample s ph conj =
+  let ci :: Int 26 = signExtend (ncoCos ph)
+      si0 :: Int 12 = ncoSin ph
+      si :: Int 26 = signExtend (if conj then negate si0 else si0)
+      ii :: Int 26 = signExtend s.i
+      qi :: Int 26 = signExtend s.q
+      re26 :: Int 26 = ((ii * ci) - (qi * si)) >> 10
+      im26 :: Int 26 = ((ii * si) + (qi * ci)) >> 10
+  in IqSample { i = sat12 (truncate re26); q = sat12 (truncate im26) }
+
+interface RfDdcIfc =
+  step     :: Bool -> Iq12 -> Bit 4 -> Action {-# always_ready, always_enabled #-}
+  outValid :: Bool {-# always_ready #-}
+  outSample :: Iq12 {-# always_ready #-}
+  phaseOut :: Bit 4 {-# always_ready #-}
+
+-- Quadrature NCO mixer + 2-tap symmetric halfband / boxcar decimate-by-2 DDC.
+mkRfDdc :: (IsModule m c) => m RfDdcIfc
+mkRfDdc =
+  module
+    phR   :: Reg (Bit 16) <- mkReg 0
+    prevI :: Reg (Int 12) <- mkReg 0
+    prevQ :: Reg (Int 12) <- mkReg 0
+    outI  :: Reg (Int 12) <- mkReg 0
+    outQ  :: Reg (Int 12) <- mkReg 0
+    oddR  :: Reg Bool     <- mkReg False
+    vldR  :: Reg Bool     <- mkReg False
+
+    interface
+      step en s ftw = action
+        if en then action
+          let ph4 :: Bit 4 = phR[15:12]
+              m :: Iq12 = mixSample s ph4 True
+              avgI :: Int 16 = (signExtend prevI + signExtend m.i) >> 1
+              avgQ :: Int 16 = (signExtend prevQ + signExtend m.q) >> 1
+          phR := phR + (zeroExtend ftw << 8)
+          prevI := m.i
+          prevQ := m.q
+          if oddR then action
+            outI := sat12 avgI
+            outQ := sat12 avgQ
+            vldR := True
+          else
+            vldR := False
+          oddR := not oddR
+        else
+          vldR := False
+      outValid = vldR
+      outSample = IqSample { i = outI; q = outQ }
+      phaseOut = phR[15:12]
+
+interface RfDucIfc =
+  step     :: Bool -> Iq12 -> Bit 4 -> Action {-# always_ready, always_enabled #-}
+  outValid :: Bool {-# always_ready #-}
+  outSample :: Iq12 {-# always_ready #-}
+  phaseOut :: Bit 4 {-# always_ready #-}
+
+-- Linear 2x interpolator + quadrature NCO upconverter DUC.
+mkRfDuc :: (IsModule m c) => m RfDucIfc
+mkRfDuc =
+  module
+    phR  :: Reg (Bit 16) <- mkReg 0
+    outI :: Reg (Int 12) <- mkReg 0
+    outQ :: Reg (Int 12) <- mkReg 0
+    vldR :: Reg Bool     <- mkReg False
+
+    interface
+      step en s ftw = action
+        if en then action
+          let ph4 :: Bit 4 = phR[15:12]
+              m :: Iq12 = mixSample s ph4 False
+          phR  := phR + (zeroExtend ftw << 8)
+          outI := m.i
+          outQ := m.q
+          vldR := True
+        else
+          vldR := False
+      outValid = vldR
+      outSample = IqSample { i = outI; q = outQ }
+      phaseOut = phR[15:12]
